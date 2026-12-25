@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+backend/.venv/
+.venv/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.log
+
+# 运行期本地数据与密钥
+.env
+data/
+backend/tests/.tmp_test_data/
+*.db
+*.db-journal
+*.db-wal
+benchmarks/results/
+
+# IDE & 系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 个人隐私简历、面试逐字稿、本地学习页与原稿规划书（严禁推送至公开 GitHub）
+个人简历_*.docx
+个人简历_*.pdf
+面试逐字稿*.docx
+面试逐字稿*.pdf
+*春招简历与面试指南*
+INTERVIEW_AND_RESUME_GUIDE.md
+零基础项目原理实验台.html
+*_项目全流程规划方案.docx
+/*.pdf
+/*.docx

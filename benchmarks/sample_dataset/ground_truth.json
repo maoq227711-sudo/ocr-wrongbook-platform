@@ -1,0 +1,32 @@
+[
+  {
+    "filename": "01_clear_math.png",
+    "scenario": "clear",
+    "subject": "高等数学",
+    "expected_text": "高等数学单元测试卷（清晰打印场景）\n1. 若函数 f(x) 在点 x0 处可导，则下列结论一定正确的是：\nA. 函数在 x0 处连续  B. 函数在 x0 处取得极值\nC. 函数二阶导数存在  D. 函数在定义域内单调递增\n2. 计算定积分时，优先考虑换元积分法与分部积分法。"
+  },
+  {
+    "filename": "02_shadow_ds.png",
+    "scenario": "shadow",
+    "subject": "数据结构",
+    "expected_text": "数据结构阶段测验（台灯阴影场景）\n1. 具有 n 个顶点的连通无向图，其生成树中包含的边数为：\nA. n 条边  B. n-1 条边\nC. n+1 条边  D. 2n 条边\n2. 二叉搜索树的中序遍历结果是一个严格有序序列。"
+  },
+  {
+    "filename": "03_tilted_physics.png",
+    "scenario": "tilted",
+    "subject": "大学物理",
+    "expected_text": "大学物理力学练习（斜拍倾斜场景）\n1. 质点系所受合外力为零时，系统的总动量保持守恒。\nA. 机械能一定守恒  B. 总动量一定守恒\nC. 角动量一定为零  D. 内力不做功\n2. 刚体绕定轴转动时，合外力矩等于转动惯量与角加速度之积。"
+  },
+  {
+    "filename": "04_red_annotation.png",
+    "scenario": "red_ink",
+    "subject": "数据结构",
+    "expected_text": "算法与数据结构错题卷（红笔批改干扰场景）\n1. 快速排序在最坏情况下的时间复杂度为：\nA. O(n)  B. O(n log n)\nC. O(n^2)  D. O(log n)\n2. 栈是一种遵循后进先出原则的受限线性表结构。"
+  },
+  {
+    "filename": "05_mixed_english_cn.png",
+    "scenario": "mixed_bilingual",
+    "subject": "英语",
+    "expected_text": "大学英语阅读与语法测验（中英混排场景）\n1. Lightweight OCR engines enable fast offline text recognition.\nA. enable  B. enables\nC. enabling  D. enabled\n2. 请结合上下文判断该非限制性定语从句的关系代词用法。"
+  }
+]

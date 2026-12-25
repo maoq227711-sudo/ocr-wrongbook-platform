@@ -1,0 +1,39 @@
+# 核心 Web 与数据层
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+sqlalchemy>=2.0.36
+alembic>=1.14.0
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+python-multipart>=0.0.17
+
+# 鉴权与安全
+PyJWT>=2.9.0
+bcrypt>=4.2.0
+
+# 图像预处理、PDF 拆页与轻量 OCR
+opencv-python-headless>=4.10.0
+Pillow>=10.4.0
+numpy>=1.26.0
+rapidocr-onnxruntime>=1.2.3
+onnxruntime>=1.19.0
+pypdfium2>=4.30.0
+
+# 错题查重与试卷导出
+jieba>=0.42.1
+scikit-learn>=1.5.0
+reportlab>=4.2.5
+python-docx>=1.1.2
+
+# 生产容器适配、可选 AI 助手客户端与标准 MCP 协议服务
+httpx>=0.27.2
+mcp>=2.0.0
+celery>=5.4.0
+redis>=5.2.0
+minio>=7.2.0
+psycopg[binary]>=3.2.0
+
+# 测试与论文对比实验
+pytest>=8.3.0
+psutil>=6.1.0
+matplotlib>=3.9.0

@@ -1,0 +1,274 @@
+"""OCR 异步识别任务派发、单查、批量轮询与防重入重试路由（/api/v1/ocr）。"""
+
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.rate_limit import enforce_rate_limit
+from app.core.response import BusinessException, ERR_CONFLICT, ERR_NOT_FOUND, ERR_VALIDATION, ok
+from app.core.security import assert_owner_or_admin, get_current_user, sign_file_url
+from app.infra.database import get_db
+from app.infra.storage import StorageBackend, get_storage
+from app.infra.task_queue import get_task_queue
+from app.models.ocr_task import OcrTask
+from app.models.paper import ExamPaper
+from app.models.user import User
+from app.schemas.paper_ocr import OcrSubmitRequest, OcrTaskOut
+from app.services.question_segmenter import auto_segment_questions
+
+router = APIRouter(prefix="/ocr", tags=["轻量OCR识别"])
+
+
+def _serialize_task(task: OcrTask) -> dict:
+    """序列化 OCR 任务并为裁剪图/预处理图附加短时效签名。"""
+    data = OcrTaskOut.model_validate(task).model_dump(mode="json")
+    data["cropped_img_url"] = sign_file_url(data.get("cropped_img_url"))
+    data["preprocessed_img_url"] = sign_file_url(data.get("preprocessed_img_url"))
+    return data
+
+
+@router.post("/submit", summary="批量提交切题框选区域至异步 OCR 队列")
+def submit_ocr_tasks(
+    payload: OcrSubmitRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """为前端框选的多个归一化区域创建 PENDING 任务并立即异步投递（含限流与队列背压保护）。"""
+    enforce_rate_limit(request, "ocr_submit", limit=40, window_seconds=60)
+
+    # 队列背压保护：防止突发海量切题打爆本地 CPU/内存
+    active_depth = int(
+        db.scalar(
+            select(func.count(OcrTask.id)).where(OcrTask.status.in_(["PENDING", "PROCESSING"]))
+        )
+        or 0
+    )
+    max_depth = get_settings().OCR_MAX_QUEUE_DEPTH
+    if active_depth >= max_depth:
+        raise BusinessException(
+            f"当前 OCR 异步队列积压已达上限（{active_depth}/{max_depth}），请稍后重试",
+            code=50301,
+            http_status=503,
+        )
+
+    paper = db.get(ExamPaper, payload.paper_id)
+    if paper is None:
+        raise BusinessException("关联试卷不存在", code=ERR_NOT_FOUND, http_status=404)
+    assert_owner_or_admin(paper.user_id, current_user)
+
+    if payload.page_no < 1 or payload.page_no > paper.page_count:
+        raise BusinessException(
+            f"页码越界：该试卷共 {paper.page_count} 页",
+            code=ERR_VALIDATION,
+            http_status=400,
+        )
+
+    preprocess_dict = payload.preprocess_options.model_dump()
+    effective_boxes = [box.model_dump() for box in payload.boxes]
+    auto_split_applied = False
+
+    # 双重防线：若仅提交了 1 个覆盖整页的大选框且开启自动拆题，后端自动按题号切分成多道独立单题任务
+    if (
+        payload.auto_split_if_fullpage
+        and len(effective_boxes) == 1
+        and effective_boxes[0]["w"] >= 0.78
+        and effective_boxes[0]["h"] >= 0.72
+    ):
+        pages = paper.pages_json or []
+        page_entry = next((p for p in pages if int(p.get("page_no", 1)) == payload.page_no), None)
+        parsed = StorageBackend.parse_api_url(page_entry.get("img_url")) if page_entry else None
+        if parsed is not None:
+            try:
+                page_bytes = get_storage().read_bytes(parsed[0], parsed[1])
+                seg = auto_segment_questions(page_bytes, preprocess_options=preprocess_dict)
+                if seg["question_count"] >= 2:
+                    effective_boxes = [
+                        {
+                            "x": b["x"],
+                            "y": b["y"],
+                            "w": b["w"],
+                            "h": b["h"],
+                            "label": b.get("label"),
+                        }
+                        for b in seg["boxes"]
+                    ]
+                    auto_split_applied = True
+            except Exception:
+                # 自动切分失败时回退原选框，不影响主流程
+                pass
+
+    created_tasks: list[OcrTask] = []
+    for box_dict in effective_boxes:
+        task = OcrTask(
+            user_id=paper.user_id,
+            paper_id=paper.id,
+            page_no=payload.page_no,
+            crop_box_json=box_dict,
+            preprocess_options_json=preprocess_dict,
+            formula_enabled=payload.enable_formula,
+            status="PENDING",
+        )
+        db.add(task)
+        created_tasks.append(task)
+
+    db.commit()
+    for task in created_tasks:
+        db.refresh(task)
+
+    queue = get_task_queue()
+    for task in created_tasks:
+        queue.enqueue_ocr_task(task.id)
+
+    msg = (
+        f"检测到整页多题，已自动拆分为 {len(created_tasks)} 道独立单题并提交识别"
+        if auto_split_applied
+        else f"已提交 {len(created_tasks)} 个异步识别任务"
+    )
+    return ok(
+        {
+            "task_ids": [t.id for t in created_tasks],
+            "auto_split_applied": auto_split_applied,
+            "tasks": [_serialize_task(t) for t in created_tasks],
+        },
+        message=msg,
+    )
+
+
+@router.get("/tasks/batch", summary="批量轮询多个 OCR 任务进度与结果")
+def get_ocr_tasks_batch(
+    ids: str = Query(..., description="逗号分隔的任务 ID 列表，例如 1,2,3"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """供前端单次轮询多个异步识别任务的状态与结果。"""
+    raw_parts = [p.strip() for p in ids.split(",") if p.strip()]
+    if not raw_parts or not all(p.isdigit() for p in raw_parts):
+        raise BusinessException("任务 ID 列表格式无效，应为逗号分隔整数", code=ERR_VALIDATION, http_status=400)
+
+    task_ids = [int(p) for p in raw_parts[:50]]
+    tasks = list(db.scalars(select(OcrTask).where(OcrTask.id.in_(task_ids))).all())
+    for task in tasks:
+        assert_owner_or_admin(task.user_id, current_user)
+
+    task_map = {t.id: _serialize_task(t) for t in tasks}
+    ordered = [task_map[tid] for tid in task_ids if tid in task_map]
+    return ok({"tasks": ordered})
+
+
+@router.get("/tasks/{task_id}", summary="查询单个 OCR 任务详情")
+def get_ocr_task(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """获取单个 OCR 任务的实时状态、识别文本、逐行置信度及分阶段耗时。"""
+    task = db.get(OcrTask, task_id)
+    if task is None:
+        raise BusinessException("OCR 任务不存在", code=ERR_NOT_FOUND, http_status=404)
+    assert_owner_or_admin(task.user_id, current_user)
+    return ok(_serialize_task(task))
+
+
+@router.post("/tasks/{task_id}/retry", summary="重新触发 OCR 异步识别任务（防并发重入）")
+def retry_ocr_task(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """将已结束（FAILED/SUCCESS）的 OCR 任务重置为 PENDING 并重新入队；拒绝重复投递执行中任务。"""
+    task = db.get(OcrTask, task_id)
+    if task is None:
+        raise BusinessException("OCR 任务不存在", code=ERR_NOT_FOUND, http_status=404)
+    assert_owner_or_admin(task.user_id, current_user)
+
+    if task.status in {"PENDING", "PROCESSING"}:
+        raise BusinessException("该任务正在排队或识别中，请勿重复提交", code=ERR_CONFLICT, http_status=409)
+
+    task.status = "PENDING"
+    task.error_message = None
+    task.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(task)
+
+    get_task_queue().enqueue_ocr_task(task.id)
+    return ok(_serialize_task(task), message="任务已重新提交")
+
+
+@router.post("/tasks/{task_id}/split", summary="将含多道题的大选框任务自动按题拆分为多道独立任务")
+def split_ocr_task_into_questions(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """在校对台发现某任务包含整页或多道题时，按题号自动将其子区域切分为多道独立单题并重新入队。"""
+    task = db.get(OcrTask, task_id)
+    if task is None:
+        raise BusinessException("OCR 任务不存在", code=ERR_NOT_FOUND, http_status=404)
+    assert_owner_or_admin(task.user_id, current_user)
+
+    paper = db.get(ExamPaper, task.paper_id)
+    if paper is None:
+        raise BusinessException("关联试卷不存在", code=ERR_NOT_FOUND, http_status=404)
+
+    pages = paper.pages_json or []
+    page_entry = next((p for p in pages if int(p.get("page_no", 1)) == task.page_no), None)
+    parsed = StorageBackend.parse_api_url(page_entry.get("img_url")) if page_entry else None
+    if parsed is None:
+        raise BusinessException("试卷页面文件不存在", code=ERR_NOT_FOUND, http_status=404)
+
+    # 在当前任务裁剪区域内自动切分，再将子框归一化坐标映射回原整页坐标系
+    from app.services.image_preprocess import crop_normalized_box, decode_image_bytes, encode_image_png
+
+    page_bytes = get_storage().read_bytes(parsed[0], parsed[1])
+    parent_box = task.crop_box_json or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
+    cropped_bgr = crop_normalized_box(decode_image_bytes(page_bytes), parent_box)
+    seg = auto_segment_questions(encode_image_png(cropped_bgr), preprocess_options=task.preprocess_options_json)
+
+    if seg["question_count"] <= 1:
+        raise BusinessException("当前区域仅检测到 1 道题，无需继续拆分", code=ERR_VALIDATION, http_status=400)
+
+    px = float(parent_box.get("x", 0.0))
+    py = float(parent_box.get("y", 0.0))
+    pw = float(parent_box.get("w", 1.0))
+    ph = float(parent_box.get("h", 1.0))
+
+    new_tasks: list[OcrTask] = []
+    for sub in seg["boxes"]:
+        mapped_box = {
+            "x": round(max(0.0, min(0.99, px + sub["x"] * pw)), 4),
+            "y": round(max(0.0, min(0.99, py + sub["y"] * ph)), 4),
+            "w": round(max(0.02, min(1.0 - max(0.0, px + sub["x"] * pw), sub["w"] * pw)), 4),
+            "h": round(max(0.02, min(1.0 - max(0.0, py + sub["y"] * ph), sub["h"] * ph)), 4),
+            "label": sub.get("label"),
+        }
+        nt = OcrTask(
+            user_id=task.user_id,
+            paper_id=task.paper_id,
+            page_no=task.page_no,
+            crop_box_json=mapped_box,
+            preprocess_options_json=task.preprocess_options_json,
+            formula_enabled=task.formula_enabled,
+            status="PENDING",
+        )
+        db.add(nt)
+        new_tasks.append(nt)
+
+    db.commit()
+    for nt in new_tasks:
+        db.refresh(nt)
+
+    queue = get_task_queue()
+    for nt in new_tasks:
+        queue.enqueue_ocr_task(nt.id)
+
+    return ok(
+        {
+            "task_ids": [t.id for t in new_tasks],
+            "tasks": [_serialize_task(t) for t in new_tasks],
+        },
+        message=f"已成功拆分为 {len(new_tasks)} 道独立单题，正在后台裁剪与识别",
+    )

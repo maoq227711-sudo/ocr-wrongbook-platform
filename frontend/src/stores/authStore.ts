@@ -1,0 +1,48 @@
+/** 全局登录态与角色状态管理（Zustand + localStorage 持久化） */
+
+import { create } from "zustand";
+import { AUTH_TOKEN_KEY, AUTH_USER_KEY } from "../api/client";
+import { useBasketStore } from "./basketStore";
+import type { UserInfo } from "../types";
+
+interface AuthState {
+  token: string | null;
+  user: UserInfo | null;
+  setAuth: (token: string, user: UserInfo) => void;
+  setUser: (user: UserInfo) => void;
+  logout: () => void;
+}
+
+function readStoredUser(): UserInfo | null {
+  try {
+    const raw = localStorage.getItem(AUTH_USER_KEY);
+    return raw ? (JSON.parse(raw) as UserInfo) : null;
+  } catch {
+    return null;
+  }
+}
+
+export const useAuthStore = create<AuthState>((set, get) => ({
+  token: localStorage.getItem(AUTH_TOKEN_KEY),
+  user: readStoredUser(),
+  setAuth: (token, user) => {
+    const prevUserId = get().user?.id;
+    // 切换账号时强制清空上一用户的组卷篮缓存，防止跨账号泄露题干或导出 403
+    if (prevUserId && prevUserId !== user.id) {
+      useBasketStore.getState().clear();
+    }
+    localStorage.setItem(AUTH_TOKEN_KEY, token);
+    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+    set({ token, user });
+  },
+  setUser: (user) => {
+    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+    set({ user });
+  },
+  logout: () => {
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    localStorage.removeItem(AUTH_USER_KEY);
+    useBasketStore.getState().clear();
+    set({ token: null, user: null });
+  },
+}));

@@ -1,0 +1,106 @@
+# 生产与论文答辩全栈容器编排（PostgreSQL + Redis + MinIO + FastAPI + Celery Worker + Nginx Frontend）
+# 注意：8GB 内存 Windows 开发机推荐直接运行 scripts/dev-start.ps1 本地轻量模式；
+# 云服务器或 >=16GB 内存机器可执行 `docker compose up -d --build` 一键拉起全栈生产环境。
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ocr_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ocr_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-ocr_wrongbook}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-ocr_user} -d $${POSTGRES_DB:-ocr_wrongbook}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      APP_MODE: docker
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ocr_user}:${POSTGRES_PASSWORD:-ocr_pass}@postgres:5432/${POSTGRES_DB:-ocr_wrongbook}
+      STORAGE_BACKEND: minio
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_BUCKET: ocr-wrongbook
+      QUEUE_BACKEND: celery
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      CACHE_BACKEND: redis
+      CACHE_REDIS_URL: redis://redis:6379/2
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-please-change-jwt-secret-in-prod-2026}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    command: celery -A app.infra.task_queue:celery_app worker --loglevel=info --concurrency=2
+    environment:
+      APP_MODE: docker
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ocr_user}:${POSTGRES_PASSWORD:-ocr_pass}@postgres:5432/${POSTGRES_DB:-ocr_wrongbook}
+      STORAGE_BACKEND: minio
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_BUCKET: ocr-wrongbook
+      QUEUE_BACKEND: celery
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      CACHE_BACKEND: redis
+      CACHE_REDIS_URL: redis://redis:6379/2
+      OCR_INTRA_OP_THREADS: 4
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+
+volumes:
+  pg_data:
+  minio_data:

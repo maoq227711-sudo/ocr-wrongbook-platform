@@ -1,0 +1,9 @@
+# 架构与技术决策记录（ADR - Architecture Decision Records）
+
+本目录沉淀《轻量 OCR 试卷识别与错题归集平台》演进过程中的核心架构权衡与工程决策，遵循标准 ADR 结构（背景 → 备选方案 → 最终决策 → 权衡后果与复盘验证），确保每项架构选择均有实测数据支撑。
+
+| 编号 | 决策主题 | 状态 | 关键量化验证 |
+| :--- | :--- | :---: | :--- |
+| [ADR-001](./ADR-001-dual-mode-architecture.md) | 双模式可切换抽象架构（`APP_MODE=local \| docker`） | 已采纳 | 单机常驻内存 **197.8 MB**，生产一键切 5 容器编排 |
+| [ADR-002](./ADR-002-lightweight-local-vector-rag.md) | 轻量本地 L2 归一化向量 RAG 替代重型向量库 | 已采纳 | 100 次检索 **P95 0.55 ms**，内存增量 < 5 MB |
+| [ADR-003](./ADR-003-mcp-dual-transport-and-rbac-isolation.md) | 标准 MCP Server 双模传输与 JWT/RBAC 防越权隔离 | 已采纳 | **23/23 pytest 全绿**，跨用户 IDOR 精准拦截 |
