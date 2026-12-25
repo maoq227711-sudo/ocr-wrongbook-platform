@@ -1,0 +1,829 @@
+"""基于 LangChain Core 的多工具 Agent 编排引擎、动态注册中心与会话记忆系统。
+
+核心架构设计（单源复用 MCP 业务引擎，支持联网 LLM 与零 Key 离线双模运行）：
+1. AgentToolRegistry：统一管理平台 5 类错题与学情工具的元数据、能力分类与动态发现；
+2. SessionMemoryStore：线程安全、按 (tenant_id, user_id, session_id) 强隔离的多轮滑动窗口记忆，
+   同时维护 LangChain BaseMessage 历史与结构化实体上下文（最近学科、错题 ID 列表与题干映射），
+   保障多轮指代（如“找第一题的同类题”“诊断刚才那道题”）的上下文一致性；
+3. WrongbookLangChainAgent：基于 langchain_core.tools.StructuredTool + BaseMessage 构建 ReAct
+   工具调用闭环；联网模式使用 ChatOpenAI.bind_tools() 驱动真实大模型规划，离线模式使用确定性
+   规划器驱动同一批 StructuredTool 执行，并记录全链路步骤 Trace 与实时观测指标。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.core.tenant import get_user_tenant_id
+from app.mcp_server import (
+    execute_mcp_diagnose_question,
+    execute_mcp_find_similar,
+    execute_mcp_learning_overview,
+    execute_mcp_recall_due_reviews,
+    execute_mcp_search_questions,
+)
+from app.models.user import User
+
+
+# ==================== 1. LangChain StructuredTool 参数模型 ====================
+
+
+class SearchQuestionsArgs(BaseModel):
+    """错题与知识规则向量检索工具入参。"""
+
+    query: str = Field(..., min_length=1, description="自然语言问题或考点关键词")
+    subject: str = Field(default="", description="可选学科过滤，如 高等数学 / 数据结构 / 大学物理 / 英语")
+    top_k: int = Field(default=5, ge=1, le=10, description="返回最大结果数")
+
+
+class RecallDueReviewsArgs(BaseModel):
+    """艾宾浩斯到期错题召回工具入参。"""
+
+    subject: str = Field(default="", description="可选学科过滤")
+    limit: int = Field(default=5, ge=1, le=20, description="召回错题条数")
+
+
+class DiagnoseQuestionArgs(BaseModel):
+    """5 维考点与最优解法诊断工具入参。"""
+
+    subject: str = Field(default="高等数学", description="学科名称")
+    stem_text: str = Field(..., min_length=1, description="需要诊断的题目题干")
+
+
+class FindSimilarArgs(BaseModel):
+    """TF-IDF 举一反三同类题检索工具入参。"""
+
+    question_id: int = Field(..., ge=1, description="源错题 ID")
+    top_k: int = Field(default=3, ge=1, le=10, description="召回相似错题数量")
+
+
+class LearningOverviewArgs(BaseModel):
+    """学情概览与薄弱点雷达工具入参。"""
+
+    days: int = Field(default=30, ge=7, le=90, description="统计天数窗口")
+
+
+# ==================== 2. Agent 工具注册、管理与动态发现中心 ====================
+
+
+@dataclass(frozen=True)
+class AgentToolMeta:
+    """单个 Agent 工具的注册元信息。"""
+
+    name: str
+    category: str
+    version: str
+    description: str
+    tags: tuple[str, ...]
+    mcp_mirror: str
+    args_schema: type[BaseModel]
+
+
+class AgentToolRegistry:
+    """线程安全的 Agent 工具注册、发现与调用统计中心。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._specs: dict[str, AgentToolMeta] = {}
+        self._call_counts: dict[str, int] = {}
+        self._error_counts: dict[str, int] = {}
+        self._latency_ms_sum: dict[str, float] = {}
+        self._register_defaults()
+
+    def _register_defaults(self) -> None:
+        """注册平台内置 5 个标准错题与学情工具（与 MCP Server 保持单源镜像）。"""
+        defaults = [
+            AgentToolMeta(
+                name="search_wrong_questions",
+                category="retrieval",
+                version="1.1.0",
+                description="基于本地 L2 归一化向量索引语义检索当前用户错题库与 39 类知识规则库",
+                tags=("rag", "vector", "search", "wrongbook"),
+                mcp_mirror="search_wrong_questions",
+                args_schema=SearchQuestionsArgs,
+            ),
+            AgentToolMeta(
+                name="recall_due_reviews",
+                category="memory_review",
+                version="1.1.0",
+                description="按艾宾浩斯遗忘曲线召回当前用户今日到期及即将到期高频错题",
+                tags=("ebbinghaus", "review", "recall"),
+                mcp_mirror="recall_due_reviews",
+                args_schema=RecallDueReviewsArgs,
+            ),
+            AgentToolMeta(
+                name="diagnose_question_knowledge",
+                category="reasoning",
+                version="1.1.0",
+                description="结合 39 类知识规则库与本地向量 RAG，对题干进行联想知识点与最优解法 5 维诊断",
+                tags=("diagnosis", "knowledge", "rag", "tutor"),
+                mcp_mirror="diagnose_question_knowledge",
+                args_schema=DiagnoseQuestionArgs,
+            ),
+            AgentToolMeta(
+                name="find_similar_wrong_questions",
+                category="retrieval",
+                version="1.1.0",
+                description="基于 TF-IDF 余弦相似度在本人同科目错题库中检索举一反三同类题",
+                tags=("tfidf", "similar", "wrongbook"),
+                mcp_mirror="find_similar_wrong_questions",
+                args_schema=FindSimilarArgs,
+            ),
+            AgentToolMeta(
+                name="get_learning_overview",
+                category="analytics",
+                version="1.1.0",
+                description="汇总当前用户学情统计、薄弱知识点分布与错因分析",
+                tags=("analytics", "overview", "weakness"),
+                mcp_mirror="get_learning_overview",
+                args_schema=LearningOverviewArgs,
+            ),
+        ]
+        for spec in defaults:
+            self.register(spec)
+
+    def register(self, spec: AgentToolMeta) -> None:
+        """动态注册或更新工具元数据。"""
+        with self._lock:
+            self._specs[spec.name] = spec
+            self._call_counts.setdefault(spec.name, 0)
+            self._error_counts.setdefault(spec.name, 0)
+            self._latency_ms_sum.setdefault(spec.name, 0.0)
+
+    def discover(self, category: str | None = None, tag: str | None = None) -> list[dict[str, Any]]:
+        """按能力分类或标签动态发现可用工具清单及实时遥测统计。"""
+        cat_clean = (category or "").strip().lower()
+        tag_clean = (tag or "").strip().lower()
+        with self._lock:
+            items: list[dict[str, Any]] = []
+            for name, spec in self._specs.items():
+                if cat_clean and spec.category.lower() != cat_clean:
+                    continue
+                if tag_clean and tag_clean not in {t.lower() for t in spec.tags}:
+                    continue
+                calls = self._call_counts.get(name, 0)
+                errs = self._error_counts.get(name, 0)
+                avg_ms = round(self._latency_ms_sum.get(name, 0.0) / calls, 3) if calls > 0 else 0.0
+                items.append(
+                    {
+                        "name": spec.name,
+                        "category": spec.category,
+                        "version": spec.version,
+                        "description": spec.description,
+                        "tags": list(spec.tags),
+                        "mcp_mirror": spec.mcp_mirror,
+                        "parameters_schema": spec.args_schema.model_json_schema(),
+                        "telemetry": {
+                            "calls": calls,
+                            "errors": errs,
+                            "avg_latency_ms": avg_ms,
+                        },
+                    }
+                )
+            return items
+
+    def record_execution(self, tool_name: str, latency_ms: float, ok: bool) -> None:
+        """记录单次工具执行耗时与成功率，供观测接口实时查看。"""
+        with self._lock:
+            self._call_counts[tool_name] = self._call_counts.get(tool_name, 0) + 1
+            self._latency_ms_sum[tool_name] = self._latency_ms_sum.get(tool_name, 0.0) + latency_ms
+            if not ok:
+                self._error_counts[tool_name] = self._error_counts.get(tool_name, 0) + 1
+
+    def build_langchain_tools(self, db: Session, user: User) -> list[BaseTool]:
+        """为指定已鉴权用户构造绑定其数据隔离作用域的 LangChain StructuredTool 列表。"""
+
+        def _wrap_json(fn: Callable[..., dict[str, Any]]) -> Callable[..., str]:
+            def _runner(**kwargs: Any) -> str:
+                data = fn(**kwargs)
+                return json.dumps(data, ensure_ascii=False)
+
+            return _runner
+
+        return [
+            StructuredTool.from_function(
+                func=_wrap_json(
+                    lambda query, subject="", top_k=5: execute_mcp_search_questions(
+                        db, user, query=query, subject=subject, top_k=top_k
+                    )
+                ),
+                name="search_wrong_questions",
+                description=self._specs["search_wrong_questions"].description,
+                args_schema=SearchQuestionsArgs,
+            ),
+            StructuredTool.from_function(
+                func=_wrap_json(
+                    lambda subject="", limit=5: execute_mcp_recall_due_reviews(
+                        db, user, subject=subject, limit=limit
+                    )
+                ),
+                name="recall_due_reviews",
+                description=self._specs["recall_due_reviews"].description,
+                args_schema=RecallDueReviewsArgs,
+            ),
+            StructuredTool.from_function(
+                func=_wrap_json(
+                    lambda subject="高等数学", stem_text="": execute_mcp_diagnose_question(
+                        db, user, subject=subject, stem_text=stem_text
+                    )
+                ),
+                name="diagnose_question_knowledge",
+                description=self._specs["diagnose_question_knowledge"].description,
+                args_schema=DiagnoseQuestionArgs,
+            ),
+            StructuredTool.from_function(
+                func=_wrap_json(
+                    lambda question_id, top_k=3: execute_mcp_find_similar(
+                        db, user, question_id=question_id, top_k=top_k
+                    )
+                ),
+                name="find_similar_wrong_questions",
+                description=self._specs["find_similar_wrong_questions"].description,
+                args_schema=FindSimilarArgs,
+            ),
+            StructuredTool.from_function(
+                func=_wrap_json(
+                    lambda days=30: execute_mcp_learning_overview(db, user, days=days)
+                ),
+                name="get_learning_overview",
+                description=self._specs["get_learning_overview"].description,
+                args_schema=LearningOverviewArgs,
+            ),
+        ]
+
+
+# ==================== 3. 多租户强隔离 Agent 会话记忆系统 ====================
+
+
+@dataclass
+class AgentSessionMemory:
+    """单会话记忆状态：LangChain 对话消息窗口 + 结构化实体记忆。"""
+
+    session_id: str
+    tenant_id: str
+    user_id: int
+    messages: list[BaseMessage] = field(default_factory=list)
+    entities: dict[str, Any] = field(
+        default_factory=lambda: {
+            "last_subject": "",
+            "last_question_ids": [],
+            "last_question_stems": {},
+            "last_question_subjects": {},
+            "last_tool": "",
+            "turn_count": 0,
+        }
+    )
+    updated_at: float = field(default_factory=time.time)
+
+
+class SessionMemoryStore:
+    """线程安全、支持 TTL 淘汰与窗口裁剪的 Agent 记忆存储（严格按 tenant+user+session 隔离）。"""
+
+    def __init__(self, max_turns: int = 8, ttl_seconds: int = 3600) -> None:
+        self._lock = threading.Lock()
+        self._sessions: dict[tuple[str, int, str], AgentSessionMemory] = {}
+        self.max_turns = max_turns
+        self.ttl_seconds = ttl_seconds
+
+    def _evict_expired_locked(self) -> None:
+        now = time.time()
+        expired = [k for k, v in self._sessions.items() if now - v.updated_at > self.ttl_seconds]
+        for k in expired:
+            del self._sessions[k]
+
+    def get_or_create(self, tenant_id: str, user_id: int, session_id: str) -> AgentSessionMemory:
+        key = (tenant_id, user_id, session_id)
+        with self._lock:
+            self._evict_expired_locked()
+            mem = self._sessions.get(key)
+            if mem is None:
+                mem = AgentSessionMemory(session_id=session_id, tenant_id=tenant_id, user_id=user_id)
+                self._sessions[key] = mem
+            mem.updated_at = time.time()
+            return mem
+
+    def append_turn(
+        self,
+        tenant_id: str,
+        user_id: int,
+        session_id: str,
+        user_msg: HumanMessage,
+        ai_msg: AIMessage,
+        entity_updates: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """追加一轮对话消息并按最大轮次窗口裁剪，同步更新结构化实体记忆。"""
+        with self._lock:
+            self._evict_expired_locked()
+            key = (tenant_id, user_id, session_id)
+            mem = self._sessions.get(key)
+            if mem is None:
+                mem = AgentSessionMemory(session_id=session_id, tenant_id=tenant_id, user_id=user_id)
+                self._sessions[key] = mem
+            mem.messages.extend([user_msg, ai_msg])
+            max_msgs = self.max_turns * 2
+            if len(mem.messages) > max_msgs:
+                mem.messages = mem.messages[-max_msgs:]
+            mem.entities["turn_count"] = int(mem.entities.get("turn_count", 0)) + 1
+            if entity_updates:
+                for k, v in entity_updates.items():
+                    if v is not None and v != "":
+                        mem.entities[k] = v
+            mem.updated_at = time.time()
+            return self._snapshot_locked(mem)
+
+    def get_snapshot(self, tenant_id: str, user_id: int, session_id: str) -> dict[str, Any]:
+        """导出可序列化的会话记忆快照，供观测接口与前端展示。"""
+        with self._lock:
+            self._evict_expired_locked()
+            mem = self._sessions.get((tenant_id, user_id, session_id))
+            if mem is None:
+                return {
+                    "session_id": session_id,
+                    "exists": False,
+                    "turn_count": 0,
+                    "entities": {},
+                    "history": [],
+                }
+            return self._snapshot_locked(mem)
+
+    def clear(self, tenant_id: str, user_id: int, session_id: str) -> bool:
+        with self._lock:
+            return self._sessions.pop((tenant_id, user_id, session_id), None) is not None
+
+    def _snapshot_locked(self, mem: AgentSessionMemory) -> dict[str, Any]:
+        return {
+            "session_id": mem.session_id,
+            "exists": True,
+            "turn_count": int(mem.entities.get("turn_count", 0)),
+            "entities": {
+                "last_subject": mem.entities.get("last_subject", ""),
+                "last_question_ids": list(mem.entities.get("last_question_ids", [])),
+                "last_tool": mem.entities.get("last_tool", ""),
+            },
+            "history": [
+                {
+                    "role": "user" if isinstance(m, HumanMessage) else "assistant",
+                    "content": str(m.content),
+                }
+                for m in mem.messages
+            ],
+            "updated_at": datetime.fromtimestamp(mem.updated_at, tz=timezone.utc).isoformat(),
+        }
+
+
+# ==================== 4. 轻量意图规划与多轮指代消解（供离线模式与评测复用） ====================
+
+SUBJECT_ALIASES: tuple[tuple[str, str], ...] = (
+    ("高等数学", "高等数学"),
+    ("高数", "高等数学"),
+    ("微积分", "高等数学"),
+    ("线性代数", "线性代数"),
+    ("线代", "线性代数"),
+    ("概率论", "概率论"),
+    ("数据结构", "数据结构"),
+    ("算法", "数据结构"),
+    ("大学物理", "大学物理"),
+    ("物理", "大学物理"),
+    ("英语", "英语"),
+    ("计算机网络", "计算机网络"),
+    ("操作系统", "操作系统"),
+)
+
+
+def _extract_subject(text: str, fallback_subject: str = "") -> str:
+    for kw, canonical in SUBJECT_ALIASES:
+        if kw in text:
+            return canonical
+    # 若存在明确跨轮指代词且未重新指定学科，沿用记忆中的上一轮学科
+    if fallback_subject and any(w in text for w in ("刚才", "上面", "这道", "第一", "第二", "继续", "它的", "这题", "同类")):
+        return fallback_subject
+    return ""
+
+
+def _extract_ordinal_index(text: str) -> int:
+    """从自然语言提取序号指代（默认第 1 题 -> 下标 0）。"""
+    if any(k in text for k in ("第二", "第2", "2题")):
+        return 1
+    if any(k in text for k in ("第三", "第3", "3题")):
+        return 2
+    return 0
+
+
+def _plan_offline_tool_call(
+    query: str,
+    entities: dict[str, Any],
+) -> tuple[str, dict[str, Any], bool]:
+    """根据用户提问与会话实体记忆，规划标准 LangChain 工具调用。
+
+    返回：(tool_name, tool_args, used_memory_reference)
+    """
+    q = (query or "").strip()
+    last_subject = str(entities.get("last_subject") or "")
+    last_qids: list[int] = list(entities.get("last_question_ids") or [])
+    last_stems: dict[int, str] = dict(entities.get("last_question_stems") or {})
+    last_subjects: dict[int, str] = dict(entities.get("last_question_subjects") or {})
+    subject = _extract_subject(q, fallback_subject=last_subject)
+
+    # 1. 同类题 / 举一反三（支持显式 ID 或多轮指代“刚才第一题/这道题”）
+    if any(k in q for k in ("同类题", "相似题", "举一反三", "类似题", "类似错题")):
+        explicit_id = re.search(r"(?:id|ID|编号|题号|错题)\s*[=:：#]?\s*(\d+)", q)
+        if explicit_id:
+            return "find_similar_wrong_questions", {"question_id": int(explicit_id.group(1)), "top_k": 3}, False
+        if last_qids:
+            idx = min(_extract_ordinal_index(q), len(last_qids) - 1)
+            return "find_similar_wrong_questions", {"question_id": int(last_qids[idx]), "top_k": 3}, True
+
+    # 2. 学情总览 / 薄弱点雷达 / 错因统计
+    if any(k in q for k in ("学情", "薄弱", "统计", "错因分布", "总体情况", "学习概览", "表现")):
+        days_match = re.search(r"(\d+)\s*天", q)
+        days = max(7, min(int(days_match.group(1)), 90)) if days_match else 30
+        return "get_learning_overview", {"days": days}, False
+
+    # 3. 艾宾浩斯到期复习召回
+    if any(k in q for k in ("到期", "今天复习", "今日复习", "待复习", "遗忘曲线", "艾宾浩斯", "抽查")):
+        limit_match = re.search(r"(\d+)\s*道", q)
+        limit = max(1, min(int(limit_match.group(1)), 20)) if limit_match else 5
+        return "recall_due_reviews", {"subject": subject, "limit": limit}, bool(subject and subject == last_subject and subject not in q)
+
+    # 4. 考点诊断与最优解法推荐（支持直接贴题干，或指代“诊断刚才那道题/第一题的考点”）
+    if any(k in q for k in ("诊断", "考点", "怎么解", "解法", "解题思路", "最优方法", "联想到什么")):
+        is_pronoun_ref = any(k in q for k in ("这道", "这题", "刚才", "第一", "第二", "它的", "上面"))
+        if is_pronoun_ref and last_qids:
+            idx = min(_extract_ordinal_index(q), len(last_qids) - 1)
+            qid = int(last_qids[idx])
+            stem = last_stems.get(qid, q)
+            subj = last_subjects.get(qid) or subject or "高等数学"
+            return "diagnose_question_knowledge", {"subject": subj, "stem_text": stem}, True
+        # 直接提取题干诊断
+        cleaned_stem = re.sub(r"^(请帮我|帮我|麻烦)?(诊断一下|分析一下|诊断|分析)?(这道|这题|下面这道)?(题的考点|题目|考点和解法)?[：:\s]*", "", q).strip()
+        return "diagnose_question_knowledge", {"subject": subject or "高等数学", "stem_text": cleaned_stem or q}, False
+
+    # 5. 默认走本地向量 RAG 语义检索错题库与 39 类知识规则
+    top_k_match = re.search(r"(\d+)\s*[道条个]", q)
+    top_k = max(1, min(int(top_k_match.group(1)), 10)) if top_k_match else 5
+    return "search_wrong_questions", {"query": q, "subject": subject, "top_k": top_k}, bool(subject and subject == last_subject and subject not in q)
+
+
+def _extract_entities_from_tool_result(
+    tool_name: str,
+    tool_args: dict[str, Any],
+    parsed: dict[str, Any],
+    prev_entities: dict[str, Any],
+) -> dict[str, Any]:
+    """从工具返回结果中提取结构化实体，供后续多轮对话消解指代。"""
+    updates: dict[str, Any] = {"last_tool": tool_name}
+    stems = dict(prev_entities.get("last_question_stems") or {})
+    subjects = dict(prev_entities.get("last_question_subjects") or {})
+    qids: list[int] = []
+
+    if tool_name == "search_wrong_questions":
+        if parsed.get("subject") and parsed["subject"] != "ALL":
+            updates["last_subject"] = parsed["subject"]
+        for hit in parsed.get("question_hits", []):
+            qid = int(hit["question_id"])
+            qids.append(qid)
+            stems[qid] = str(hit.get("stem_preview") or hit.get("stem_text") or "")
+            subjects[qid] = str(hit.get("subject") or "")
+            if not updates.get("last_subject") and subjects[qid]:
+                updates["last_subject"] = subjects[qid]
+    elif tool_name == "recall_due_reviews":
+        for item in parsed.get("recalled_items", []):
+            qid = int(item["question_id"])
+            qids.append(qid)
+            stems[qid] = str(item.get("stem_text") or "")
+            subjects[qid] = str(item.get("subject") or "")
+            if not updates.get("last_subject") and subjects[qid]:
+                updates["last_subject"] = subjects[qid]
+    elif tool_name == "find_similar_wrong_questions":
+        if parsed.get("subject"):
+            updates["last_subject"] = parsed["subject"]
+        for item in parsed.get("similar_items", []):
+            qid = int(item["id"])
+            qids.append(qid)
+            stems[qid] = str(item.get("stem_text") or "")
+            subjects[qid] = str(parsed.get("subject") or "")
+    elif tool_name == "diagnose_question_knowledge":
+        if tool_args.get("subject"):
+            updates["last_subject"] = str(tool_args["subject"])
+
+    if qids:
+        updates["last_question_ids"] = qids
+        updates["last_question_stems"] = stems
+        updates["last_question_subjects"] = subjects
+    return updates
+
+
+def _render_grounded_answer(tool_name: str, parsed: dict[str, Any], used_memory: bool) -> tuple[str, list[dict[str, Any]]]:
+    """将工具返回的真实数据库/RAG 数据综合为无幻觉、可溯源的中文回答。"""
+    citations: list[dict[str, Any]] = []
+    prefix = "（已自动结合本会话历史上下文）" if used_memory else ""
+
+    if tool_name == "search_wrong_questions":
+        q_hits = parsed.get("question_hits", [])
+        kb_hits = parsed.get("knowledge_hits", [])
+        lines = [f"{prefix}已通过本地向量 RAG 检索完成（耗时 {parsed.get('retrieval_ms', 0)} ms）："]
+        if q_hits:
+            lines.append(f"- 命中个人历史错题 {len(q_hits)} 道：")
+            for idx, h in enumerate(q_hits[:3], start=1):
+                stem_show = str(h.get("stem_preview") or h.get("stem_text") or "")[:60]
+                lines.append(f"  {idx}. [ID={h['question_id']}][{h['subject']}] {stem_show}（相关度 {h['score']}）")
+                citations.append({"type": "wrong_question", "id": h["question_id"], "score": h["score"]})
+        else:
+            lines.append("- 当前个人错题库暂无高度匹配的历史错题。")
+        if kb_hits:
+            lines.append(f"- 关联知识规则 {len(kb_hits)} 条：")
+            for k in kb_hits[:3]:
+                lines.append(f"  · [{k['subject']}] {k['title']} -> 最优解法：{k['best_method']}")
+                citations.append({"type": "knowledge_rule", "id": k["rule_id"], "score": k["score"]})
+        return "\n".join(lines), citations
+
+    if tool_name == "recall_due_reviews":
+        items = parsed.get("recalled_items", [])
+        due_cnt = parsed.get("due_count", 0)
+        lines = [f"{prefix}按艾宾浩斯遗忘曲线为你召回 {len(items)} 道复习题（其中当前已到期 {due_cnt} 道）："]
+        for idx, it in enumerate(items[:5], start=1):
+            tag_flag = "已到期" if it.get("is_due_now") else "即将到期"
+            lines.append(f"{idx}. [ID={it['question_id']}][{it['subject']}][{tag_flag}] {it['stem_text'][:65]}")
+            citations.append({"type": "due_review", "id": it["question_id"], "is_due": it.get("is_due_now")})
+        if not items:
+            lines.append("当前筛选范围内暂无待复习错题。")
+        return "\n".join(lines), citations
+
+    if tool_name == "diagnose_question_knowledge":
+        kps = parsed.get("associated_knowledge", [])
+        best = parsed.get("best_method", {})
+        methods = parsed.get("available_methods", [])
+        lines = [
+            f"{prefix}已完成 5 维考点诊断：",
+            f"- 联想知识点：{'、'.join(kps) if kps else '综合题型分析'}",
+            f"- 推荐最优解法：{best.get('name', '常规分步法')}（{best.get('reason', '')}）",
+            f"- 备选方法数：{len(methods)} 种；易错诊断：{parsed.get('error_diagnosis', '')}",
+        ]
+        for k in parsed.get("rag_references", {}).get("knowledge_hits", [])[:2]:
+            citations.append({"type": "knowledge_rule", "id": k["rule_id"], "score": k["score"]})
+        return "\n".join(lines), citations
+
+    if tool_name == "find_similar_wrong_questions":
+        sim = parsed.get("similar_items", [])
+        src_id = parsed.get("source_question_id")
+        lines = [f"{prefix}已基于错题 ID={src_id}（{parsed.get('subject', '')}）通过 TF-IDF 召回 {len(sim)} 道举一反三同类题："]
+        for idx, s in enumerate(sim, start=1):
+            lines.append(f"{idx}. [ID={s['id']}] {s['stem_text'][:65]}（相似度 {s['similarity']}）")
+            citations.append({"type": "similar_question", "id": s["id"], "similarity": s["similarity"]})
+        if not sim:
+            lines.append("当前同科目错题库中暂未发现超过相似度阈值的同类错题。")
+        return "\n".join(lines), citations
+
+    # get_learning_overview
+    summary = parsed.get("summary") if isinstance(parsed.get("summary"), dict) else {}
+    total = int(summary.get("total_questions", 0))
+    due = int(summary.get("today_due_count", 0))
+    radar = parsed.get("knowledge_radar", [])
+    weak_str = (
+        "、".join(f"{w['name']}({w['question_count']}题/薄弱分{w['weakness_score']})" for w in radar[:3])
+        if radar
+        else "暂无明显集中薄弱点"
+    )
+    lines = [
+        f"{prefix}近 {parsed.get('days', 30)} 天个人学情总览：",
+        f"- 累计收录错题：{total} 道，当前到期复习：{due} 道；",
+        f"- 高频薄弱知识点：{weak_str}。",
+    ]
+    citations.append({"type": "analytics_overview", "total_questions": total, "today_due_count": due})
+    return "\n".join(lines), citations
+
+
+# ==================== 5. 主 Agent 编排执行器（双模：LangChain LLM / 离线 ReAct） ====================
+
+
+class WrongbookLangChainAgent:
+    """基于 LangChain Core 的双模错题学习 Agent（工具注册发现 + 多轮记忆 + 全链路 Trace）。"""
+
+    SYSTEM_PROMPT = (
+        "你是轻量 OCR 错题平台的 AI 学习导师 Agent。"
+        "回答用户关于错题检索、到期复习、考点诊断、同类题举一反三或学情统计的问题时，"
+        "必须优先调用已注册的 LangChain 工具获取真实数据库与 RAG 数据，严禁编造不存在的错题 ID 或统计数字。"
+    )
+
+    def __init__(
+        self,
+        registry: AgentToolRegistry | None = None,
+        memory_store: SessionMemoryStore | None = None,
+    ) -> None:
+        self.registry = registry or agent_tool_registry
+        self.memory_store = memory_store or agent_memory_store
+
+    def run(
+        self,
+        db: Session,
+        user: User,
+        query: str,
+        session_id: str | None = None,
+        mode: str = "offline",
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        llm_override: Any | None = None,
+        max_steps: int = 4,
+    ) -> dict[str, Any]:
+        """执行一轮 LangChain Tool-Calling Agent 推理与记忆持久化，返回完整可观测 Trace。"""
+        clean_q = (query or "").strip()
+        if not clean_q:
+            raise ValueError("提问内容 query 不能为空")
+
+        t0 = time.perf_counter()
+        trace_id = f"ag-{uuid.uuid4().hex[:12]}"
+        tenant_id = get_user_tenant_id(user)
+        sid = (session_id or "").strip() or f"sess-{uuid.uuid4().hex[:10]}"
+
+        mem = self.memory_store.get_or_create(tenant_id, user.id, sid)
+        lc_tools = self.registry.build_langchain_tools(db, user)
+        tool_map: dict[str, BaseTool] = {t.name: t for t in lc_tools}
+
+        steps: list[dict[str, Any]] = []
+        citations: list[dict[str, Any]] = []
+        entity_updates: dict[str, Any] = {}
+        used_memory = False
+        actual_mode = "offline"
+
+        use_online = (mode == "online" and bool(api_key)) or (llm_override is not None)
+        if use_online:
+            actual_mode = "online"
+            answer, steps, citations, entity_updates = self._run_online_llm_loop(
+                query=clean_q,
+                history=list(mem.messages),
+                prev_entities=dict(mem.entities),
+                lc_tools=lc_tools,
+                tool_map=tool_map,
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                llm_override=llm_override,
+                max_steps=max_steps,
+            )
+            used_memory = len(mem.messages) > 0
+        else:
+            tool_name, tool_args, used_memory = _plan_offline_tool_call(clean_q, mem.entities)
+            tool = tool_map[tool_name]
+            step_t0 = time.perf_counter()
+            ok_flag = True
+            err_msg = ""
+            parsed: dict[str, Any] = {}
+            try:
+                raw_json = tool.invoke(tool_args)
+                parsed = json.loads(raw_json) if isinstance(raw_json, str) else dict(raw_json)
+            except Exception as exc:
+                ok_flag = False
+                err_msg = str(exc)
+            step_ms = round((time.perf_counter() - step_t0) * 1000.0, 3)
+            self.registry.record_execution(tool_name, step_ms, ok_flag)
+
+            steps.append(
+                {
+                    "step": 1,
+                    "tool": tool_name,
+                    "args": tool_args,
+                    "ok": ok_flag,
+                    "error": err_msg,
+                    "latency_ms": step_ms,
+                    "used_memory_ref": used_memory,
+                }
+            )
+            if ok_flag:
+                entity_updates = _extract_entities_from_tool_result(tool_name, tool_args, parsed, mem.entities)
+                answer, citations = _render_grounded_answer(tool_name, parsed, used_memory)
+            else:
+                answer = f"调用工具 `{tool_name}` 时遇到问题：{err_msg}"
+
+        mem_snapshot = self.memory_store.append_turn(
+            tenant_id=tenant_id,
+            user_id=user.id,
+            session_id=sid,
+            user_msg=HumanMessage(content=clean_q),
+            ai_msg=AIMessage(content=answer),
+            entity_updates=entity_updates,
+        )
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        return {
+            "trace_id": trace_id,
+            "session_id": sid,
+            "mode": actual_mode,
+            "answer": answer,
+            "used_memory": used_memory,
+            "steps": steps,
+            "citations": citations,
+            "memory_snapshot": mem_snapshot,
+            "total_latency_ms": total_ms,
+        }
+
+    def _run_online_llm_loop(
+        self,
+        query: str,
+        history: list[BaseMessage],
+        prev_entities: dict[str, Any],
+        lc_tools: list[BaseTool],
+        tool_map: dict[str, BaseTool],
+        api_key: str | None,
+        base_url: str | None,
+        model: str | None,
+        llm_override: Any | None,
+        max_steps: int,
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        """联网模式：通过 ChatOpenAI.bind_tools() 驱动标准 LangChain 多步 ReAct 工具调用循环。"""
+        if llm_override is not None:
+            llm_with_tools = llm_override.bind_tools(lc_tools) if hasattr(llm_override, "bind_tools") else llm_override
+        else:
+            from langchain_openai import ChatOpenAI
+
+            client_kwargs: dict[str, Any] = {
+                "api_key": api_key,
+                "model": (model or "gpt-4o-mini").strip(),
+                "temperature": 0.2,
+                "timeout": 45,
+            }
+            if base_url and base_url.strip():
+                client_kwargs["base_url"] = base_url.strip().rstrip("/")
+            llm_with_tools = ChatOpenAI(**client_kwargs).bind_tools(lc_tools)
+
+        messages: list[BaseMessage] = [SystemMessage(content=self.SYSTEM_PROMPT)]
+        messages.extend(history)
+        messages.append(HumanMessage(content=query))
+
+        steps: list[dict[str, Any]] = []
+        citations: list[dict[str, Any]] = []
+        entity_updates: dict[str, Any] = {}
+        final_answer = ""
+
+        for step_idx in range(1, max(1, max_steps) + 1):
+            ai_msg = llm_with_tools.invoke(messages)
+            messages.append(ai_msg)
+            tool_calls = getattr(ai_msg, "tool_calls", None) or []
+            if not tool_calls:
+                final_answer = str(ai_msg.content or "").strip()
+                break
+
+            for tc in tool_calls:
+                t_name = str(tc.get("name") or "")
+                t_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                tc_id = str(tc.get("id") or f"call_{step_idx}_{uuid.uuid4().hex[:6]}")
+                tool = tool_map.get(t_name)
+                st0 = time.perf_counter()
+                ok_flag = True
+                err_msg = ""
+                tool_output = ""
+                if tool is None:
+                    ok_flag = False
+                    err_msg = f"未注册的工具：{t_name}"
+                    tool_output = json.dumps({"error": err_msg}, ensure_ascii=False)
+                else:
+                    try:
+                        tool_output = str(tool.invoke(t_args))
+                        parsed = json.loads(tool_output)
+                        entity_updates.update(
+                            _extract_entities_from_tool_result(t_name, t_args, parsed, prev_entities)
+                        )
+                        _, step_cites = _render_grounded_answer(t_name, parsed, used_memory=False)
+                        citations.extend(step_cites)
+                    except Exception as exc:
+                        ok_flag = False
+                        err_msg = str(exc)
+                        tool_output = json.dumps({"error": err_msg}, ensure_ascii=False)
+                step_ms = round((time.perf_counter() - st0) * 1000.0, 3)
+                self.registry.record_execution(t_name, step_ms, ok_flag)
+                steps.append(
+                    {
+                        "step": len(steps) + 1,
+                        "tool": t_name,
+                        "args": t_args,
+                        "ok": ok_flag,
+                        "error": err_msg,
+                        "latency_ms": step_ms,
+                    }
+                )
+                messages.append(ToolMessage(content=tool_output, tool_call_id=tc_id, name=t_name))
+
+        if not final_answer:
+            final_answer = "已完成工具检索与多步编排，请查看关联错题与溯源引用。"
+        return final_answer, steps, citations, entity_updates
+
+
+# 全局单例：供 FastAPI 路由、CLI Demo 与自动化评测套件共享
+agent_tool_registry = AgentToolRegistry()
+agent_memory_store = SessionMemoryStore(max_turns=8, ttl_seconds=3600)
+wrongbook_agent = WrongbookLangChainAgent(
+    registry=agent_tool_registry,
+    memory_store=agent_memory_store,
+)

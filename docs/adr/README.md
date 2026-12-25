@@ -7,3 +7,4 @@
 | [ADR-001](./ADR-001-dual-mode-architecture.md) | 双模式可切换抽象架构（`APP_MODE=local \| docker`） | 已采纳 | 单机常驻内存 **197.8 MB**，生产一键切 5 容器编排 |
 | [ADR-002](./ADR-002-lightweight-local-vector-rag.md) | 轻量本地 L2 归一化向量 RAG 替代重型向量库 | 已采纳 | 100 次检索 **P95 0.55 ms**，内存增量 < 5 MB |
 | [ADR-003](./ADR-003-mcp-dual-transport-and-rbac-isolation.md) | 标准 MCP Server 双模传输与 JWT/RBAC 防越权隔离 | 已采纳 | **23/23 pytest 全绿**，跨用户 IDOR 精准拦截 |
+| [ADR-004](./ADR-004-langchain-agent-memory-and-eval.md) | LangChain 工具注册中心、多租户会话记忆与 Agent 自动化评测 | 已采纳 | 10 用例评测 **100% 工具/记忆/溯源达标**（稳态 P95 **22.36 ms**），**27/27 pytest 全绿** |

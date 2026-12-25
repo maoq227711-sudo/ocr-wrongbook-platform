@@ -35,6 +35,9 @@ jobs:
         run: |
           pytest -v --junitxml=../pytest-report.xml
 
+      - name: 运行 LangChain Agent 10 用例自动化评测门禁
+        run: python benchmarks/eval_agent.py
+
       - name: 上传自动化测试报告产物
         if: always()
         uses: actions/upload-artifact@v4

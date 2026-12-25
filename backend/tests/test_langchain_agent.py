@@ -1,0 +1,243 @@
+"""LangChain 多工具 Agent 编排、工具动态发现、会话记忆隔离与自动化评测回归测试。"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, ToolMessage
+
+from app.infra.database import SessionLocal
+from app.models.user import User
+from app.services.langchain_agent import (
+    AgentToolRegistry,
+    SessionMemoryStore,
+    WrongbookLangChainAgent,
+)
+from sqlalchemy import select
+from tests.conftest import register_and_login
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+
+def _create_question(client: TestClient, headers: dict[str, str], subject: str, stem_text: str) -> int:
+    resp = client.post(
+        "/api/v1/questions",
+        headers=headers,
+        json={
+            "subject": subject,
+            "question_type": "calculation",
+            "stem_text": stem_text,
+            "answer_text": "参考答案",
+            "error_reason": "concept_unclear",
+            "ignore_duplicate": True,
+        },
+    )
+    assert resp.status_code == 200
+    return int(resp.json()["data"]["question"]["id"])
+
+
+def test_agent_tool_registry_discovery_and_filtering(client: TestClient) -> None:
+    """验证 Agent 工具注册中心动态发现、分类过滤与参数 JSON Schema 暴露。"""
+    headers = register_and_login(client, "lc_reg_user", role="student")
+    all_res = client.get("/api/v1/agent/registry", headers=headers)
+    assert all_res.status_code == 200
+    data = all_res.json()["data"]
+    assert data["framework"] == "langchain-core"
+    assert data["tool_count"] == 5
+    names = {t["name"] for t in data["tools"]}
+    assert {
+        "search_wrong_questions",
+        "recall_due_reviews",
+        "diagnose_question_knowledge",
+        "find_similar_wrong_questions",
+        "get_learning_overview",
+    } == names
+
+    # 按能力分类动态发现（retrieval 应仅命中 2 个检索类工具）
+    ret_res = client.get("/api/v1/agent/registry", params={"category": "retrieval"}, headers=headers)
+    assert ret_res.status_code == 200
+    ret_names = {t["name"] for t in ret_res.json()["data"]["tools"]}
+    assert ret_names == {"search_wrong_questions", "find_similar_wrong_questions"}
+
+
+def test_agent_multi_turn_memory_consistency_and_isolation(client: TestClient) -> None:
+    """验证多轮上下文指代消解（第一题同类题 + 考点诊断）以及跨用户同 session_id 记忆零串话。"""
+    headers_a = register_and_login(client, "lc_mem_user_a", role="student")
+    headers_b = register_and_login(client, "lc_mem_user_b", role="student")
+
+    q1 = _create_question(
+        client,
+        headers_a,
+        "高等数学",
+        "求极限 lim(x->0) (sin x - x) / x^3，结合洛必达法则与泰勒公式计算。",
+    )
+    q2 = _create_question(
+        client,
+        headers_a,
+        "高等数学",
+        "计算极限 lim(x->0) (tan x - sin x) / x^3，利用洛必达法则与泰勒公式求解。",
+    )
+    _create_question(
+        client,
+        headers_b,
+        "英语",
+        "User B 私有英语错题：虚拟语气倒装结构辨析。",
+    )
+
+    shared_sid = "shared-session-001"
+    # Turn 1：A 检索高数错题，记忆系统自动写入学科与错题 ID 列表
+    t1 = client.post(
+        "/api/v1/agent/chat",
+        headers=headers_a,
+        json={"query": "帮我检索高等数学里洛必达法则相关错题", "session_id": shared_sid},
+    )
+    assert t1.status_code == 200
+    d1 = t1.json()["data"]
+    assert d1["steps"][0]["tool"] == "search_wrong_questions"
+    assert d1["steps"][0]["ok"] is True
+    assert d1["memory_snapshot"]["entities"]["last_subject"] == "高等数学"
+    assert q1 in d1["memory_snapshot"]["entities"]["last_question_ids"]
+
+    # Turn 2：A 仅说“找刚才第一题的同类题”（不提 ID 和学科），验证多轮指代消解成功召回 q2
+    t2 = client.post(
+        "/api/v1/agent/chat",
+        headers=headers_a,
+        json={"query": "把刚才第一题的同类题找出来", "session_id": shared_sid},
+    )
+    assert t2.status_code == 200
+    d2 = t2.json()["data"]
+    assert d2["used_memory"] is True
+    assert d2["steps"][0]["tool"] == "find_similar_wrong_questions"
+    assert d2["steps"][0]["ok"] is True
+    assert any(c.get("id") in (q1, q2) for c in d2["citations"])
+
+    # Turn 3：A 继续追问“诊断一下这道题的考点”，自动沿用高数上下文与题干
+    t3 = client.post(
+        "/api/v1/agent/chat",
+        headers=headers_a,
+        json={"query": "诊断一下刚才这道题的考点和最优解法", "session_id": shared_sid},
+    )
+    assert t3.status_code == 200
+    d3 = t3.json()["data"]
+    assert d3["used_memory"] is True
+    assert d3["steps"][0]["tool"] == "diagnose_question_knowledge"
+    assert d3["steps"][0]["args"]["subject"] == "高等数学"
+
+    # 跨用户记忆强隔离：User B 查询同一个 session_id 不得看到 User A 的任何历史与实体
+    mem_b = client.get(f"/api/v1/agent/sessions/{shared_sid}/memory", headers=headers_b)
+    assert mem_b.status_code == 200
+    assert mem_b.json()["data"]["exists"] is False
+    assert mem_b.json()["data"]["history"] == []
+
+    # User A 可读取与清空自身会话记忆
+    mem_a = client.get(f"/api/v1/agent/sessions/{shared_sid}/memory", headers=headers_a)
+    assert mem_a.status_code == 200
+    assert mem_a.json()["data"]["turn_count"] == 3
+
+    del_a = client.delete(f"/api/v1/agent/sessions/{shared_sid}/memory", headers=headers_a)
+    assert del_a.status_code == 200
+    assert del_a.json()["data"]["cleared"] is True
+
+
+def test_langchain_online_bind_tools_react_loop_and_idor_guard(client: TestClient) -> None:
+    """验证标准 LangChain ChatOpenAI.bind_tools() 多步 ReAct 循环与跨用户 IDOR 防护。"""
+    headers_a = register_and_login(client, "lc_online_a", role="student")
+    headers_b = register_and_login(client, "lc_online_b", role="student")
+    qid_a = _create_question(
+        client,
+        headers_a,
+        "数据结构",
+        "使用 Dijkstra 算法求解带权有向图最短路径的堆优化复杂度分析。",
+    )
+    qid_b = _create_question(
+        client,
+        headers_b,
+        "数据结构",
+        "User B 私有图论错题：拓扑排序与关键路径计算。",
+    )
+
+    class _FakeBoundLLM:
+        """模拟支持 bind_tools() 的 LangChain ChatModel，验证完整 tool_calls -> ToolMessage -> 终答协议。"""
+
+        def __init__(self) -> None:
+            self.bound_tool_names: list[str] = []
+            self.call_idx = 0
+            self.seen_tool_messages: list[ToolMessage] = []
+
+        def bind_tools(self, tools: list[Any]) -> "_FakeBoundLLM":
+            self.bound_tool_names = [t.name for t in tools]
+            return self
+
+        def invoke(self, messages: list[Any]) -> AIMessage:
+            self.call_idx += 1
+            if self.call_idx == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_wrong_questions",
+                            "args": {"query": "Dijkstra 最短路径", "subject": "数据结构", "top_k": 3},
+                            "id": "call_step_1",
+                        },
+                        {
+                            "name": "find_similar_wrong_questions",
+                            "args": {"question_id": qid_b, "top_k": 3},
+                            "id": "call_idor_attempt",
+                        },
+                    ],
+                )
+            self.seen_tool_messages = [m for m in messages if isinstance(m, ToolMessage)]
+            return AIMessage(content="已基于真实召回的 Dijkstra 错题完成分析并拦截越权访问。")
+
+    fake_llm = _FakeBoundLLM()
+    agent = WrongbookLangChainAgent(
+        registry=AgentToolRegistry(),
+        memory_store=SessionMemoryStore(),
+    )
+    with SessionLocal() as db:
+        user_a = db.scalar(select(User).where(User.username == "lc_online_a"))
+        assert user_a is not None
+        out = agent.run(
+            db=db,
+            user=user_a,
+            query="帮我查一下我的最短路径错题",
+            session_id="online-react-test",
+            mode="online",
+            llm_override=fake_llm,
+        )
+
+    assert out["mode"] == "online"
+    assert len(fake_llm.bound_tool_names) == 5
+    assert len(out["steps"]) == 2
+    # 第一步合法召回本人错题成功
+    assert out["steps"][0]["tool"] == "search_wrong_questions"
+    assert out["steps"][0]["ok"] is True
+    assert any(c.get("id") == qid_a for c in out["citations"])
+    # 第二步尝试访问 User B 的错题 ID 必须被防越权拦截（ok=False）
+    assert out["steps"][1]["tool"] == "find_similar_wrong_questions"
+    assert out["steps"][1]["ok"] is False
+    assert "无权访问" in out["steps"][1]["error"]
+    # 验证 ToolMessage 正确回灌给模型并生成最终回答
+    assert len(fake_llm.seen_tool_messages) == 2
+    first_payload = json.loads(str(fake_llm.seen_tool_messages[0].content))
+    assert first_payload["user"] == "lc_online_a"
+    assert "Dijkstra" in out["answer"]
+
+
+def test_agent_evaluation_benchmark_suite_passes() -> None:
+    """运行 10 用例自动化 Agent 评测套件，锁定工具选择/参数提取/多轮记忆/无幻觉溯源 100% 达标。"""
+    from benchmarks.eval_agent import run_agent_evaluation
+
+    report = run_agent_evaluation()
+    assert report["total_cases"] == 10
+    assert report["tool_selection_accuracy"] == 1.0
+    assert report["arg_extraction_accuracy"] == 1.0
+    assert report["memory_consistency_rate"] == 1.0
+    assert report["grounded_citation_rate"] == 1.0
+    assert report["p95_latency_ms"] < 500.0

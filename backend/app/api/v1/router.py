@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.api.v1 import analytics, auth, exports, files, mcp, metrics, ocr, papers, questions, reviews, tags
+from app.api.v1 import agent, analytics, auth, exports, files, mcp, metrics, ocr, papers, questions, reviews, tags
 from app.core.config import get_settings
 from app.core.response import ok
 from app.infra.database import get_db
@@ -63,4 +63,5 @@ api_router.include_router(exports.router)
 api_router.include_router(analytics.router)
 api_router.include_router(metrics.router)
 api_router.include_router(mcp.router)
+api_router.include_router(agent.router)
 api_router.include_router(files.router)
