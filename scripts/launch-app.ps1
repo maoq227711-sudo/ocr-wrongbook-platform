@@ -25,11 +25,15 @@ if (Test-PlatformHealthy) {
     exit 0
 }
 
-# 2. 若首次运行尚无数据库，自动完成迁移与演示数据初始化
-if (-not (Test-Path $DbFile)) {
-    Push-Location $BackendDir
+# 2. 每次启动自动执行幂等数据库迁移（保障版本升级后旧库平滑演进）；仅首次建库时初始化演示数据
+$isFirstRun = -not (Test-Path $DbFile)
+Push-Location $BackendDir
+try {
     & $VenvAlembic upgrade head | Out-Null
-    & $VenvPython scripts\seed.py | Out-Null
+    if ($isFirstRun) {
+        & $VenvPython scripts\seed.py | Out-Null
+    }
+} finally {
     Pop-Location
 }
 
