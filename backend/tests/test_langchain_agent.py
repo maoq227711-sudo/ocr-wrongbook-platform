@@ -241,3 +241,71 @@ def test_agent_evaluation_benchmark_suite_passes() -> None:
     assert report["memory_consistency_rate"] == 1.0
     assert report["grounded_citation_rate"] == 1.0
     assert report["p95_latency_ms"] < 500.0
+
+
+def test_context_window_token_budget_and_auto_summarization() -> None:
+    """验证 Context Window Token 预算监控与超窗自动摘要压缩（保持 Token 边界并保留历史摘要）。"""
+    from langchain_core.messages import HumanMessage
+
+    store = SessionMemoryStore(max_turns=8, ttl_seconds=600, max_tokens=180)
+    tenant, uid, sid = "t_ctx", 99, "ctx-budget-test"
+    for idx in range(5):
+        snap = store.append_turn(
+            tenant_id=tenant,
+            user_id=uid,
+            session_id=sid,
+            user_msg=HumanMessage(content=f"第 {idx + 1} 轮高等数学极限与泰勒展开错题分析请求，附带详细背景说明。"),
+            ai_msg=AIMessage(content=f"第 {idx + 1} 轮诊断结果：优先采用等价无穷小与泰勒公式展开并注意高阶余项校验。"),
+            entity_updates={"last_subject": "高等数学"},
+        )
+    cw = snap["context_window"]
+    assert cw["max_tokens"] == 180
+    assert cw["compressed_turns"] >= 2
+    assert len(cw["summary_text"]) > 10
+    assert snap["entities"]["last_subject"] == "高等数学"
+    assert len(snap["history"]) < 10
+
+
+def test_study_plan_three_stage_workflow_endpoint_and_isolation(client: TestClient) -> None:
+    """验证 3 阶段个性化复习计划 Workflow 接口全链路执行、阶段耗时与多用户隔离。"""
+    headers_a = register_and_login(client, "wf_user_a", role="student")
+    headers_b = register_and_login(client, "wf_user_b", role="student")
+    _create_question(
+        client,
+        headers_a,
+        "高等数学",
+        "求极限 lim(x->0) (sin x - x) / x^3，使用洛必达法则与泰勒公式化简。",
+    )
+    _create_question(
+        client,
+        headers_a,
+        "数据结构",
+        "Dijkstra 算法在存在负权边时为何失效？请分析贪心选择性质。",
+    )
+
+    res_a = client.post(
+        "/api/v1/agent/workflows/study-plan",
+        headers=headers_a,
+        json={"subject": "", "limit": 5},
+    )
+    assert res_a.status_code == 200
+    data_a = res_a.json()["data"]
+    assert data_a["workflow_name"] == "smart_daily_study_plan"
+    assert len(data_a["stages"]) == 3
+    assert [s["tool"] for s in data_a["stages"]] == [
+        "recall_due_reviews",
+        "diagnose_question_knowledge",
+        "get_learning_overview",
+    ]
+    assert len(data_a["action_items"]) == 2
+    assert data_a["estimated_minutes"] > 0
+    assert len(data_a["citations"]) == 2
+
+    # User B 无个人错题时不得看到 User A 的复习计划条目（严格隔离）
+    res_b = client.post(
+        "/api/v1/agent/workflows/study-plan",
+        headers=headers_b,
+        json={"subject": "", "limit": 5},
+    )
+    assert res_b.status_code == 200
+    assert res_b.json()["data"]["action_items"] == []

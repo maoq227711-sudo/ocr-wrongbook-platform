@@ -5,6 +5,7 @@ import { Button, ConfigProvider, Result } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AppLayout } from "./components/AppLayout";
+import { AgentWorkbenchPage } from "./pages/AgentWorkbenchPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { ExportBasketPage } from "./pages/ExportBasketPage";
 import { LoginPage } from "./pages/LoginPage";
@@ -91,6 +92,7 @@ export const App: React.FC = () => {
               <Route path="review" element={<TodayReviewPage />} />
               <Route path="export" element={<ExportBasketPage />} />
               <Route path="tags" element={<TagManagePage />} />
+              <Route path="agent" element={<AgentWorkbenchPage />} />
               <Route path="metrics" element={<MetricsPage />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />

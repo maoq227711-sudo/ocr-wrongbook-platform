@@ -2,6 +2,9 @@
 
 import { AUTH_TOKEN_KEY, http, unwrap } from "./client";
 import type {
+  AgentChatResponse,
+  AgentMemorySnapshot,
+  AgentToolSpec,
   AiChatMessage,
   AiSuggestResult,
   AnalyticsOverview,
@@ -15,6 +18,7 @@ import type {
   PreprocessOptions,
   QuestionType,
   SimilarQuestion,
+  StudyPlanWorkflowResponse,
   SystemMetrics,
   TagItem,
   TagTreeNode,
@@ -211,6 +215,29 @@ export const analyticsApi = {
     unwrap<{ total_records: number; items: ClassTopErrorItem[]; question_ids: number[] }>(
       http.get("/analytics/class-top-errors", { params: { subject: subject || undefined, limit } })
     ),
+};
+
+export const agentApi = {
+  registry: (category?: string) =>
+    unwrap<{ framework: string; tool_count: number; tools: AgentToolSpec[] }>(
+      http.get("/agent/registry", { params: { category: category || undefined } })
+    ),
+  chat: (payload: {
+    query: string;
+    session_id?: string;
+    mode?: "offline" | "online";
+    api_key?: string;
+    base_url?: string;
+    model?: string;
+  }) => unwrap<AgentChatResponse>(http.post("/agent/chat", payload)),
+  getMemory: (sessionId: string) =>
+    unwrap<AgentMemorySnapshot>(http.get(`/agent/sessions/${encodeURIComponent(sessionId)}/memory`)),
+  clearMemory: (sessionId: string) =>
+    unwrap<{ session_id: string; cleared: boolean }>(
+      http.delete(`/agent/sessions/${encodeURIComponent(sessionId)}/memory`)
+    ),
+  runStudyPlanWorkflow: (payload: { subject?: string; limit?: number }) =>
+    unwrap<StudyPlanWorkflowResponse>(http.post("/agent/workflows/study-plan", payload)),
 };
 
 /** 基于原生 Fetch + ReadableStream 解析后端 SSE 流式追问响应 */

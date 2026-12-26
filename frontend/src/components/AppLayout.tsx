@@ -11,6 +11,7 @@ import {
   FileSearchOutlined,
   LogoutOutlined,
   PrinterOutlined,
+  RobotOutlined,
   TagsOutlined,
 } from "@ant-design/icons";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
@@ -57,6 +58,7 @@ export const AppLayout: React.FC = () => {
       ),
     },
     { key: "/tags", icon: <TagsOutlined />, label: "知识点标签管理" },
+    { key: "/agent", icon: <RobotOutlined />, label: "AI Agent 工作台" },
     { key: "/metrics", icon: <DashboardOutlined />, label: "系统性能监控" },
   ];
 

@@ -26,6 +26,13 @@ class AgentChatRequest(BaseModel):
     model: str | None = Field(default=None, max_length=100, description="模型名称")
 
 
+class StudyPlanWorkflowRequest(BaseModel):
+    """三阶段个性化学习复习 Workflow 入参。"""
+
+    subject: str = Field(default="", max_length=64, description="可选学科过滤")
+    limit: int = Field(default=5, ge=1, le=10, description="本次规划纳入的最大错题数")
+
+
 @router.get("/registry", summary="动态发现 Agent 工具注册中心与实时调用遥测")
 def discover_agent_tools(
     category: str | None = Query(default=None, description="按能力分类过滤：retrieval / memory_review / reasoning / analytics"),
@@ -98,3 +105,28 @@ def clear_agent_session_memory(
         session_id=session_id,
     )
     return ok({"session_id": session_id, "cleared": cleared})
+
+
+@router.post("/workflows/study-plan", summary="执行三阶段个性化复习计划 Agent Workflow")
+def run_study_plan_workflow(
+    payload: StudyPlanWorkflowRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """串联「到期错题召回 -> 批量考点诊断 -> 学情综合复习方案」三阶段 DAG 工作流并返回全链路耗时。"""
+    enforce_rate_limit(
+        request,
+        "agent_workflow",
+        limit=30,
+        window_seconds=60,
+        tenant_id=get_user_tenant_id(current_user),
+        user_id=current_user.id,
+    )
+    result = wrongbook_agent.run_study_plan_workflow(
+        db=db,
+        user=current_user,
+        subject=payload.subject,
+        limit=payload.limit,
+    )
+    return ok(result)

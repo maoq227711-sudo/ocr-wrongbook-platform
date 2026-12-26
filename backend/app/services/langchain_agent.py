@@ -264,17 +264,29 @@ class AgentToolRegistry:
         ]
 
 
-# ==================== 3. 多租户强隔离 Agent 会话记忆系统 ====================
+# ==================== 3. 多租户强隔离 Agent 会话记忆与 Context Window 预算管理 ====================
+
+
+def estimate_tokens(text: str) -> int:
+    """中英混合轻量 Token 估算器（无需重型词表加载，精确刻画 Context Window 占用趋势）。"""
+    if not text:
+        return 0
+    cjk_cnt = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other_cnt = len(text) - cjk_cnt
+    # 中文约 1.4 token/字，英文与符号约 0.35 token/字符
+    return max(1, int(round(cjk_cnt * 1.4 + other_cnt * 0.35)))
 
 
 @dataclass
 class AgentSessionMemory:
-    """单会话记忆状态：LangChain 对话消息窗口 + 结构化实体记忆。"""
+    """单会话记忆状态：LangChain 对话消息窗口 + Token 预算摘要 + 结构化实体记忆。"""
 
     session_id: str
     tenant_id: str
     user_id: int
     messages: list[BaseMessage] = field(default_factory=list)
+    summary_text: str = ""
+    compressed_turns: int = 0
     entities: dict[str, Any] = field(
         default_factory=lambda: {
             "last_subject": "",
@@ -289,19 +301,42 @@ class AgentSessionMemory:
 
 
 class SessionMemoryStore:
-    """线程安全、支持 TTL 淘汰与窗口裁剪的 Agent 记忆存储（严格按 tenant+user+session 隔离）。"""
+    """线程安全、支持 Context Window Token 预算压缩与 TTL 淘汰的 Agent 记忆存储（严格按 tenant+user+session 隔离）。"""
 
-    def __init__(self, max_turns: int = 8, ttl_seconds: int = 3600) -> None:
+    def __init__(self, max_turns: int = 8, ttl_seconds: int = 3600, max_tokens: int = 1600) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[tuple[str, int, str], AgentSessionMemory] = {}
         self.max_turns = max_turns
         self.ttl_seconds = ttl_seconds
+        self.max_tokens = max_tokens
 
     def _evict_expired_locked(self) -> None:
         now = time.time()
         expired = [k for k, v in self._sessions.items() if now - v.updated_at > self.ttl_seconds]
         for k in expired:
             del self._sessions[k]
+
+    def _calc_memory_tokens_locked(self, mem: AgentSessionMemory) -> int:
+        total = estimate_tokens(mem.summary_text) if mem.summary_text else 0
+        for m in mem.messages:
+            total += estimate_tokens(str(m.content))
+        return total
+
+    def _compact_if_needed_locked(self, mem: AgentSessionMemory) -> None:
+        """超轮次或超 Context Window Token 预算时，自动将最旧轮次折叠压缩进滚动摘要。"""
+        max_msgs = self.max_turns * 2
+        while len(mem.messages) > 2 and (
+            len(mem.messages) > max_msgs or self._calc_memory_tokens_locked(mem) > self.max_tokens
+        ):
+            old_u = mem.messages.pop(0)
+            old_a = mem.messages.pop(0) if mem.messages else None
+            u_snip = str(old_u.content).replace("\n", " ")[:36]
+            a_snip = str(old_a.content).replace("\n", " ")[:48] if old_a else ""
+            piece = f"问:{u_snip} -> 答:{a_snip}"
+            merged = f"{mem.summary_text}；{piece}" if mem.summary_text else piece
+            # 限制摘要长度，避免摘要自身撑爆 Token 预算
+            mem.summary_text = merged[-260:]
+            mem.compressed_turns += 1
 
     def get_or_create(self, tenant_id: str, user_id: int, session_id: str) -> AgentSessionMemory:
         key = (tenant_id, user_id, session_id)
@@ -323,7 +358,7 @@ class SessionMemoryStore:
         ai_msg: AIMessage,
         entity_updates: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """追加一轮对话消息并按最大轮次窗口裁剪，同步更新结构化实体记忆。"""
+        """追加一轮对话消息并触发 Context Window 预算检查与自动摘要压缩，同步更新结构化实体记忆。"""
         with self._lock:
             self._evict_expired_locked()
             key = (tenant_id, user_id, session_id)
@@ -332,9 +367,7 @@ class SessionMemoryStore:
                 mem = AgentSessionMemory(session_id=session_id, tenant_id=tenant_id, user_id=user_id)
                 self._sessions[key] = mem
             mem.messages.extend([user_msg, ai_msg])
-            max_msgs = self.max_turns * 2
-            if len(mem.messages) > max_msgs:
-                mem.messages = mem.messages[-max_msgs:]
+            self._compact_if_needed_locked(mem)
             mem.entities["turn_count"] = int(mem.entities.get("turn_count", 0)) + 1
             if entity_updates:
                 for k, v in entity_updates.items():
@@ -344,7 +377,7 @@ class SessionMemoryStore:
             return self._snapshot_locked(mem)
 
     def get_snapshot(self, tenant_id: str, user_id: int, session_id: str) -> dict[str, Any]:
-        """导出可序列化的会话记忆快照，供观测接口与前端展示。"""
+        """导出可序列化的会话记忆与 Context Window 预算快照，供观测接口与前端展示。"""
         with self._lock:
             self._evict_expired_locked()
             mem = self._sessions.get((tenant_id, user_id, session_id))
@@ -355,6 +388,14 @@ class SessionMemoryStore:
                     "turn_count": 0,
                     "entities": {},
                     "history": [],
+                    "context_window": {
+                        "used_tokens": 0,
+                        "max_tokens": self.max_tokens,
+                        "utilization_pct": 0.0,
+                        "compressed_turns": 0,
+                        "summary_text": "",
+                        "boundary_strategy": "sliding_window_with_auto_summary",
+                    },
                 }
             return self._snapshot_locked(mem)
 
@@ -363,6 +404,8 @@ class SessionMemoryStore:
             return self._sessions.pop((tenant_id, user_id, session_id), None) is not None
 
     def _snapshot_locked(self, mem: AgentSessionMemory) -> dict[str, Any]:
+        used_tokens = self._calc_memory_tokens_locked(mem)
+        util_pct = round(min(100.0, (used_tokens / max(1, self.max_tokens)) * 100.0), 1)
         return {
             "session_id": mem.session_id,
             "exists": True,
@@ -371,6 +414,14 @@ class SessionMemoryStore:
                 "last_subject": mem.entities.get("last_subject", ""),
                 "last_question_ids": list(mem.entities.get("last_question_ids", [])),
                 "last_tool": mem.entities.get("last_tool", ""),
+            },
+            "context_window": {
+                "used_tokens": used_tokens,
+                "max_tokens": self.max_tokens,
+                "utilization_pct": util_pct,
+                "compressed_turns": mem.compressed_turns,
+                "summary_text": mem.summary_text,
+                "boundary_strategy": "sliding_window_with_auto_summary",
             },
             "history": [
                 {
@@ -664,6 +715,7 @@ class WrongbookLangChainAgent:
             answer, steps, citations, entity_updates = self._run_online_llm_loop(
                 query=clean_q,
                 history=list(mem.messages),
+                summary_text=mem.summary_text,
                 prev_entities=dict(mem.entities),
                 lc_tools=lc_tools,
                 tool_map=tool_map,
@@ -673,7 +725,7 @@ class WrongbookLangChainAgent:
                 llm_override=llm_override,
                 max_steps=max_steps,
             )
-            used_memory = len(mem.messages) > 0
+            used_memory = len(mem.messages) > 0 or bool(mem.summary_text)
         else:
             tool_name, tool_args, used_memory = _plan_offline_tool_call(clean_q, mem.entities)
             tool = tool_map[tool_name]
@@ -733,6 +785,7 @@ class WrongbookLangChainAgent:
         self,
         query: str,
         history: list[BaseMessage],
+        summary_text: str,
         prev_entities: dict[str, Any],
         lc_tools: list[BaseTool],
         tool_map: dict[str, BaseTool],
@@ -758,7 +811,10 @@ class WrongbookLangChainAgent:
                 client_kwargs["base_url"] = base_url.strip().rstrip("/")
             llm_with_tools = ChatOpenAI(**client_kwargs).bind_tools(lc_tools)
 
-        messages: list[BaseMessage] = [SystemMessage(content=self.SYSTEM_PROMPT)]
+        sys_prompt = self.SYSTEM_PROMPT
+        if summary_text:
+            sys_prompt = f"{sys_prompt}\n\n【历史对话压缩摘要】\n{summary_text}"
+        messages: list[BaseMessage] = [SystemMessage(content=sys_prompt)]
         messages.extend(history)
         messages.append(HumanMessage(content=query))
 
@@ -819,10 +875,129 @@ class WrongbookLangChainAgent:
             final_answer = "已完成工具检索与多步编排，请查看关联错题与溯源引用。"
         return final_answer, steps, citations, entity_updates
 
+    def run_study_plan_workflow(
+        self,
+        db: Session,
+        user: User,
+        subject: str = "",
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """执行 3 阶段教育复习 Workflow（到期错题召回 -> 批量考点诊断 -> 个性化复习计划合成）。"""
+        t0 = time.perf_counter()
+        workflow_id = f"wf-{uuid.uuid4().hex[:12]}"
+        safe_limit = max(1, min(int(limit), 10))
+        stages: list[dict[str, Any]] = []
+        citations: list[dict[str, Any]] = []
+
+        # Stage 1：按艾宾浩斯曲线召回到期与高频待复习错题
+        s1_t0 = time.perf_counter()
+        recalled = execute_mcp_recall_due_reviews(db, user, subject=subject, limit=safe_limit)
+        s1_ms = round((time.perf_counter() - s1_t0) * 1000.0, 3)
+        self.registry.record_execution("recall_due_reviews", s1_ms, True)
+        recalled_items = recalled.get("recalled_items", [])
+        stages.append(
+            {
+                "stage": 1,
+                "name": "艾宾浩斯到期错题召回",
+                "tool": "recall_due_reviews",
+                "status": "completed",
+                "latency_ms": s1_ms,
+                "output_summary": f"召回 {len(recalled_items)} 道错题（当前已到期 {recalled.get('due_count', 0)} 道）",
+            }
+        )
+
+        # Stage 2：对召回错题逐题调用 39 类知识规则 + 本地向量 RAG 提炼考点与最优解法
+        s2_t0 = time.perf_counter()
+        action_items: list[dict[str, Any]] = []
+        kp_freq: dict[str, int] = {}
+        for item in recalled_items:
+            diag = execute_mcp_diagnose_question(
+                db,
+                user,
+                subject=str(item.get("subject") or "高等数学"),
+                stem_text=str(item.get("stem_text") or ""),
+            )
+            kps = list(diag.get("associated_knowledge") or [])
+            for kp in kps:
+                kp_freq[kp] = kp_freq.get(kp, 0) + 1
+            best = diag.get("best_method") or {}
+            action_items.append(
+                {
+                    "question_id": item["question_id"],
+                    "subject": item["subject"],
+                    "stem_preview": str(item.get("stem_text") or "")[:90],
+                    "is_due_now": bool(item.get("is_due_now")),
+                    "wrong_count": int(item.get("wrong_count", 1)),
+                    "associated_knowledge": kps[:3],
+                    "recommended_method": str(best.get("name") or "分步拆解法"),
+                    "error_diagnosis": str(diag.get("error_diagnosis") or ""),
+                    "estimated_minutes": 6 if int(item.get("wrong_count", 1)) >= 2 else 4,
+                }
+            )
+            citations.append({"type": "workflow_question", "id": item["question_id"], "subject": item["subject"]})
+        s2_ms = round((time.perf_counter() - s2_t0) * 1000.0, 3)
+        self.registry.record_execution("diagnose_question_knowledge", s2_ms, True)
+        stages.append(
+            {
+                "stage": 2,
+                "name": "批量考点诊断与最优解法匹配",
+                "tool": "diagnose_question_knowledge",
+                "status": "completed",
+                "latency_ms": s2_ms,
+                "output_summary": f"完成 {len(action_items)} 道题的 5 维诊断，提炼出 {len(kp_freq)} 个关联考点",
+            }
+        )
+
+        # Stage 3：结合 30 天学情看板合成今日个性化复习方案
+        s3_t0 = time.perf_counter()
+        overview = execute_mcp_learning_overview(db, user, days=30)
+        s3_ms = round((time.perf_counter() - s3_t0) * 1000.0, 3)
+        self.registry.record_execution("get_learning_overview", s3_ms, True)
+
+        top_kps = [k for k, _ in sorted(kp_freq.items(), key=lambda x: x[1], reverse=True)[:4]]
+        total_minutes = sum(int(x["estimated_minutes"]) for x in action_items)
+        summary_block = overview.get("summary") or {}
+        if action_items:
+            plan_summary = (
+                f"今日建议专注复习 {len(action_items)} 道优先错题（预计耗时 {total_minutes} 分钟），"
+                f"重点攻克：{'、'.join(top_kps) if top_kps else '综合题型巩固'}。"
+                f"当前错题本共 {summary_block.get('total_questions', 0)} 题，"
+                f"今日到期 {summary_block.get('today_due_count', 0)} 题。"
+            )
+        else:
+            plan_summary = "当前筛选学科下暂无待复习错题，可先上传新试卷或放宽学科筛选条件。"
+
+        stages.append(
+            {
+                "stage": 3,
+                "name": "学情聚合与个性化计划合成",
+                "tool": "get_learning_overview",
+                "status": "completed",
+                "latency_ms": s3_ms,
+                "output_summary": f"生成 {len(action_items)} 项复习清单（预计 {total_minutes} 分钟）",
+            }
+        )
+
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "workflow_id": workflow_id,
+            "workflow_name": "smart_daily_study_plan",
+            "user": user.username,
+            "tenant_id": get_user_tenant_id(user),
+            "subject_filter": subject.strip() or "ALL",
+            "plan_summary": plan_summary,
+            "estimated_minutes": total_minutes,
+            "priority_knowledge_points": top_kps,
+            "action_items": action_items,
+            "stages": stages,
+            "citations": citations,
+            "total_latency_ms": total_ms,
+        }
+
 
 # 全局单例：供 FastAPI 路由、CLI Demo 与自动化评测套件共享
 agent_tool_registry = AgentToolRegistry()
-agent_memory_store = SessionMemoryStore(max_turns=8, ttl_seconds=3600)
+agent_memory_store = SessionMemoryStore(max_turns=8, ttl_seconds=3600, max_tokens=1600)
 wrongbook_agent = WrongbookLangChainAgent(
     registry=agent_tool_registry,
     memory_store=agent_memory_store,

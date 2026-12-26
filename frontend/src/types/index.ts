@@ -259,6 +259,97 @@ export interface AiChatMessage {
   content: string;
 }
 
+export interface AgentToolSpec {
+  name: string;
+  category: string;
+  version: string;
+  description: string;
+  tags: string[];
+  mcp_mirror: string;
+  telemetry: {
+    calls: number;
+    errors: number;
+    avg_latency_ms: number;
+  };
+}
+
+export interface AgentContextWindow {
+  used_tokens: number;
+  max_tokens: number;
+  utilization_pct: number;
+  compressed_turns: number;
+  summary_text: string;
+  boundary_strategy: string;
+}
+
+export interface AgentMemorySnapshot {
+  session_id: string;
+  exists: boolean;
+  turn_count: number;
+  entities: {
+    last_subject?: string;
+    last_question_ids?: number[];
+    last_tool?: string;
+  };
+  context_window?: AgentContextWindow;
+  history: AiChatMessage[];
+  updated_at?: string;
+}
+
+export interface AgentStepTrace {
+  step: number;
+  tool: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  error?: string;
+  latency_ms: number;
+  used_memory_ref?: boolean;
+}
+
+export interface AgentChatResponse {
+  trace_id: string;
+  session_id: string;
+  mode: "offline" | "online";
+  answer: string;
+  used_memory: boolean;
+  steps: AgentStepTrace[];
+  citations: Array<Record<string, unknown>>;
+  memory_snapshot: AgentMemorySnapshot;
+  total_latency_ms: number;
+}
+
+export interface StudyPlanWorkflowResponse {
+  workflow_id: string;
+  workflow_name: string;
+  user: string;
+  tenant_id: string;
+  subject_filter: string;
+  plan_summary: string;
+  estimated_minutes: number;
+  priority_knowledge_points: string[];
+  action_items: Array<{
+    question_id: number;
+    subject: string;
+    stem_preview: string;
+    is_due_now: boolean;
+    wrong_count: number;
+    associated_knowledge: string[];
+    recommended_method: string;
+    error_diagnosis: string;
+    estimated_minutes: number;
+  }>;
+  stages: Array<{
+    stage: number;
+    name: string;
+    tool: string;
+    status: string;
+    latency_ms: number;
+    output_summary: string;
+  }>;
+  citations: Array<Record<string, unknown>>;
+  total_latency_ms: number;
+}
+
 export interface SystemMetrics {
   runtime: {
     app_mode: string;
