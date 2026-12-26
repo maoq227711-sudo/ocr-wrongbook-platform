@@ -1,6 +1,6 @@
 /** 全量 22 个后端 RESTful API 强类型封装 */
 
-import { AUTH_TOKEN_KEY, http, unwrap } from "./client";
+import { AUTH_TOKEN_KEY, http, refreshAccessTokenOnce, unwrap } from "./client";
 import type {
   AgentChatResponse,
   AgentMemorySnapshot,
@@ -33,9 +33,14 @@ export const systemApi = {
 
 export const authApi = {
   login: (username: string, password: string) =>
-    unwrap<{ access_token: string; token_type: string; user: UserInfo }>(
+    unwrap<{ access_token: string; token_type: string; expires_in?: number; user: UserInfo }>(
       http.post("/auth/login", { username, password })
     ),
+  refresh: () =>
+    unwrap<{ access_token: string; token_type: string; expires_in?: number; user: UserInfo }>(
+      http.post("/auth/refresh", {})
+    ),
+  logout: () => unwrap<{ logged_out: boolean }>(http.post("/auth/logout", {})),
   register: (payload: {
     username: string;
     password: string;
@@ -271,16 +276,25 @@ export async function streamAiChat(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const token = localStorage.getItem(AUTH_TOKEN_KEY);
-  const res = await fetch("/api/v1/questions/ai-chat/stream", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(payload),
-    signal,
-  });
+  const doFetch = (tok: string | null) =>
+    fetch("/api/v1/questions/ai-chat/stream", {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+  let res = await doFetch(localStorage.getItem(AUTH_TOKEN_KEY));
+  if (res.status === 401) {
+    const freshToken = await refreshAccessTokenOnce();
+    if (freshToken) {
+      res = await doFetch(freshToken);
+    }
+  }
 
   if (!res.ok) {
     let errText = `请求失败 (${res.status})`;

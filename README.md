@@ -4,7 +4,7 @@
 
 > **核心工程亮点**：
 > 1. **双模式可切换抽象架构（`APP_MODE=local | docker`）**：本地开发与答辩断网兜底默认使用 SQLite WAL + 进程内异步线程池 + 线程安全 LRU/TTL 缓存 + 本地存储（普通 8GB 内存纯 CPU 笔记本内存峰值仅 ~240 MB，双击桌面图标一键秒开）；生产与云服务器环境通过环境变量一键切换至 **PostgreSQL + Redis + Celery + MinIO** 全栈容器编排。
-> 2. **企业级并发优化、多租户隔离、本地向量 RAG、标准 MCP 协议与多模态 LangChain 全栈 Agent 工作台**：内置 Cache-Aside 读写加速、OCR SHA-256 内容指纹缓存（**55.6× 加速**）、多租户逻辑隔离与配额、本地 L2 归一化向量 RAG 索引（同科硬隔离、P95 **< 2 ms**）、**标准 MCP Server（官方 SDK v2，stdio + JWT HTTP JSON-RPC 双模）**、**LangChain Core 多模态全栈 Agent 工作台（`/agent` 交互页支持离线零 Key / 自备 API Key 在线双模切换 + 离线问候/闲聊路由与中文单复数精准数量解析 + 零前置纯文本 HMAC 签名高清原题图文卡片直出 + 卡片一键加入组卷篮 + 按用户隔离会话持久化 + 四层联动硬删除与单调序号作用域记忆墓碑 + 动态工具注册中心 + Context Window Token 预算自动摘要压缩 + 三阶段图文复习规划 Workflow + 10 用例 100% 达标自动化评测）**、静态资源 GZip + Immutable 边缘缓存、滑动窗口限流（HTTP 429）、异步队列背压（HTTP 503）、全链路 Trace-ID 实时监控台（`/metrics`）、GitHub Actions CI/CD、SAST 静态安全扫描（80 源文件 0 漏洞）与 **46 项全量自动化回归测试**。
+> 2. **生产级分布式扩展、纵深安全基线、独立多租户实体、可插拔检索与模块化全栈 Agent 工作台**：内置 Cache-Aside 读写加速、OCR SHA-256 内容指纹缓存（**59.5× 加速**）、双模式分布式滑动窗口限流（Local LRU 防泄漏 / Redis `EVALSHA` 原子 Lua + 受信任代理白名单防 XFF 伪造）、多实例 Redis Agent 会话同步（含全局单调 `op_seq` 墓碑）、标准 Prometheus 0.0.4 `/metrics` 指标端点（自动归并 404 防高基数 OOM）、**独立 `tenants` 租户实体表与外键约束（支持动态配额、停用全链路阻断及可选 PostgreSQL RLS）**、生产弱密钥启动 Fail-Fast 熔断、**短效 Access Token + HttpOnly Refresh Token 单次轮换（重放自动吊销令牌族）+ 独立服务端登出黑名单 + 原子防爆破锁定 + 前端 Axios 401 单飞自动续期**、独立文件签名密钥与租户/用户归属绑定、**可插拔向量检索抽象（默认零依赖 TF-IDF L2 / 可选 OpenAI-Compatible Embedding 稠密语义检索与故障平滑回退）**、**113 类 8 学科外置 JSON 规则资产（Pydantic Schema 校验 + 热重载联动失效）**、**标准 MCP Server（官方 SDK v2，stdio + JWT HTTP JSON-RPC 双模）**、**模块化 LangChain Agent 子包（`services/agent/` 5 模块 + 前端 `components/agent/` & `components/wrongbook/` 组件化拆分）**、非 root 多 Worker Docker 容器、GitHub Actions 全栈门禁（SAST 100 源文件 0 漏洞 + Bandit 0 高中危 + pip-audit + ESLint 0 errors + **66 项后端 pytest + 9 项前端 Vitest 单元测试**）。
 > 3. **架构技术决策记录（ADR）**：详见 [docs/adr/README.md](./docs/adr/README.md)（含双模式架构、本地轻量向量 RAG、MCP 双模与防越权、LangChain Agent 记忆与评测、Context Window 预算与复习 Workflow、多模态原题卡片与双模工作台、零前置卡片直出与四层联动硬删除 **7 篇标准 ADR 文档**）。
 
 ---
@@ -82,10 +82,10 @@ sequenceDiagram
 
 | **架构层** | **关键技术选型** |
 | :--- | :--- |
-| **前端工作台** | React 18、Vite 6、TypeScript 5、Ant Design 5、Tailwind CSS 3、Konva (`react-konva`)、KaTeX、ECharts 5、Zustand、原生 Fetch SSE 流式渲染 |
-| **后端与高并发** | Python 3.13、FastAPI（44 个 REST/SSE/MCP/Agent/Workflow 接口）、SQLAlchemy 2.0、Alembic、Cache-Aside 双模式缓存（Local LRU+TTL / Redis）、滑动窗口限流、全链路观测中间件、标准 MCP Server（官方 SDK v2）、LangChain Core 多模态 Agent 与工作流编排 |
-| **安全防御** | PyJWT、bcrypt（72B UTF-8 守卫）、RBAC 权限隔离、HMAC-SHA256 短时效文件签名、防 IDOR 越权、PDF 防内联 XSS (`nosniff` + `attachment`) |
-| **轻量 OCR 与 AI** | OpenCV（去红批/去阴影/纠偏/墨迹投影自动切题）、RapidOCR ONNX（13.07 MB）、SHA-256 OCR 指纹缓存、pypdfium2、8 学科 113 类离线规则库（同科硬隔离）+ OpenAI 兼容多模态看图解题与 SSE 追问 |
+| **前端工作台** | React 18、Vite 6、TypeScript 5、Ant Design 5、Tailwind CSS 3、Konva (`react-konva`)、KaTeX、ECharts 5、Zustand、Axios 401 单飞续期拦截器、ESLint v9 + Vitest 单元测试 |
+| **后端与高并发** | Python 3.13、FastAPI（47 个 REST/SSE/MCP/Agent/Workflow/Prometheus 接口）、SQLAlchemy 2.0、Alembic、Cache-Aside 双模式缓存（Local LRU+TTL / Redis）、双模式原子滑动窗口限流（Local LRU / Redis Lua）、标准 Prometheus 0.0.4 `/metrics`、标准 MCP Server（官方 SDK v2）、LangChain Core 多模态 Agent（Redis 跨实例记忆同步） |
+| **安全防御** | PyJWT（短效 Access + HttpOnly Refresh 单次轮换 + 重放吊销令牌族）、独立认证黑名单与原子防爆破锁定、生产弱密钥启动熔断、独立密钥 HMAC-SHA256 租户/用户绑定文件签名、bcrypt（72B UTF-8 守卫）、RBAC 权限隔离、PDF 防内联 XSS (`nosniff` + `attachment`)、SAST + Bandit + pip-audit / npm audit |
+| **轻量 OCR 与 AI** | OpenCV（去红批/去阴影/纠偏/墨迹投影自动切题）、RapidOCR ONNX（13.07 MB）、SHA-256 OCR 指纹缓存、pypdfium2、可插拔检索策略（本地 TF-IDF L2 / 在线 Embedding API）、8 学科 113 类 JSON 外置规则资产（同科硬隔离 + 热重载）+ OpenAI 兼容多模态看图解题与 SSE 追问 |
 | **业务核心算法** | jieba + scikit-learn TF-IDF 余弦相似度查重与举一反三推荐、艾宾浩斯遗忘曲线调度、ReportLab 中文 PDF + python-docx |
 | **部署与运维** | 单端口全栈托管 + Windows 桌面快捷方式（`scripts/launch-app.ps1`）、Docker Compose 5 容器编排（PostgreSQL / Redis / MinIO / Backend+Worker / Nginx） |
 

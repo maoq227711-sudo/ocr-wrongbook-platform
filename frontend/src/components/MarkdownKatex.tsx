@@ -38,8 +38,12 @@ export const MarkdownKatex: React.FC<MarkdownKatexProps> = ({ content, className
     const text = typeof content === "string" ? content : content == null ? "" : String(content);
     if (!text) return '<span class="text-slate-400">暂无内容</span>';
 
-    // 使用带私用区字符的唯一占位前缀，避免与用户正文发生冲突
-    const sentinel = `\uE000MK_${Math.random().toString(36).slice(2, 8)}_`;
+    // 使用确定性私用区占位前缀（动态防碰撞），保持纯函数幂等渲染
+    let sentinel = "\uE000MK_";
+    while (text.includes(sentinel)) {
+      sentinel += "X";
+    }
+    sentinel += "_";
     const placeholders: string[] = [];
     const put = (html: string) => {
       const idx = placeholders.length;
@@ -48,7 +52,7 @@ export const MarkdownKatex: React.FC<MarkdownKatexProps> = ({ content, className
     };
 
     // 第一步：提取 $$...$$ 块级公式，再线性扫描 $...$ 行内公式（不使用正则后行断言，全浏览器兼容）
-    let processed = text.replace(/\$\$([\s\S]+?)\$\$/g, (_m, expr: string) => put(renderLatex(expr, true)));
+    const processed = text.replace(/\$\$([\s\S]+?)\$\$/g, (_m, expr: string) => put(renderLatex(expr, true)));
 
     let out = "";
     let i = 0;

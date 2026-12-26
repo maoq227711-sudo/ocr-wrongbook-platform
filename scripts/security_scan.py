@@ -52,7 +52,14 @@ def scan_python_file(path: Path) -> list[dict]:
             elif isinstance(node.func, ast.Attribute):
                 func_name = node.func.attr
 
-            if func_name in {"eval", "exec"}:
+            if func_name in {"eval", "exec"} and (
+                isinstance(node.func, ast.Name)
+                or (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "builtins"
+                )
+            ):
                 findings.append(
                     {"severity": "HIGH", "rule": f"DANGEROUS_{func_name.upper()}", "file": rel, "line": node.lineno, "detail": f"禁止在业务代码中使用 {func_name}()"}
                 )

@@ -87,7 +87,7 @@ export const ReviewProofreadPane: React.FC<ReviewProofreadPaneProps> = ({
     const detected = (task.raw_ocr_json?.text || "").trim();
     setStemText(detected);
     // 根据是否含 A. B. 选项自动预判题型
-    setQuestionType(/[A-D][\.、．]/.test(detected) ? "single_choice" : "calculation");
+    setQuestionType(/[A-D][.、．]/.test(detected) ? "single_choice" : "calculation");
     setErrorReason("concept_unclear");
     setMasteryLevel(1);
     setTagIds([]);

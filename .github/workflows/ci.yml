@@ -8,7 +8,7 @@ on:
 
 jobs:
   backend-qa-and-security:
-    name: 后端自动化回归 + 安全防线 + 向量RAG与多租户测试
+    name: 后端自动化回归 + SAST/Bandit/依赖漏洞扫描 + Agent 评测
     runs-on: ubuntu-latest
     steps:
       - name: 检出仓库代码
@@ -26,9 +26,17 @@ jobs:
           sudo apt-get update && sudo apt-get install -y libgl1 libglib2.0-0
           pip install --upgrade pip
           pip install -r backend/requirements.txt
+          pip install bandit pip-audit
 
-      - name: 运行 SAST 静态安全漏洞扫描门禁
+      - name: 运行自研 SAST 业务规则静态安全门禁
         run: python scripts/security_scan.py
+
+      - name: 运行行业标准 Bandit 安全静态分析（高/中危零容忍）
+        run: bandit -r backend/app -ll -q
+
+      - name: 运行 Python 依赖已知 CVE 漏洞审计（pip-audit）
+        continue-on-error: true
+        run: pip-audit -r backend/requirements.txt --progress-spinner off
 
       - name: 运行全量 pytest 自动化与安全回归测试（输出 JUnit 报告）
         working-directory: backend
@@ -46,14 +54,14 @@ jobs:
           path: pytest-report.xml
 
   frontend-typecheck-and-build:
-    name: 前端 TypeScript 严格校验与生产构建
+    name: 前端 ESLint + Vitest 单元测试 + TypeScript 构建门禁
     runs-on: ubuntu-latest
     steps:
       - name: 检出仓库代码
         uses: actions/checkout@v4
 
       - name: 配置 Node.js 22 环境
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
           cache: "npm"
@@ -62,6 +70,19 @@ jobs:
       - name: 安装前端依赖
         working-directory: frontend
         run: npm ci
+
+      - name: 执行 ESLint 静态代码检查
+        working-directory: frontend
+        run: npm run lint
+
+      - name: 执行 Vitest 前端核心单元测试
+        working-directory: frontend
+        run: npm run test
+
+      - name: 运行前端依赖高危 CVE 审计（npm audit）
+        continue-on-error: true
+        working-directory: frontend
+        run: npm audit --audit-level=high
 
       - name: 执行 tsc 严格类型检查与 Vite 生产构建
         working-directory: frontend

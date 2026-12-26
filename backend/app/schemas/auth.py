@@ -55,8 +55,15 @@ class UserOut(BaseModel):
 
 
 class LoginData(BaseModel):
-    """登录成功响应载荷。"""
+    """登录与令牌刷新成功响应载荷。"""
 
     access_token: str
     token_type: str = "bearer"
+    expires_in: int = 1800
     user: UserOut
+
+
+class RefreshRequest(BaseModel):
+    """可选的刷新请求体（浏览器默认自动携带 HttpOnly Cookie，非浏览器客户端可传 body）。"""
+
+    refresh_token: Optional[str] = Field(default=None, max_length=2048)

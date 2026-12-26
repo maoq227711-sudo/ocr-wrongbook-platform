@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.response import BusinessException, ERR_FORBIDDEN, ERR_NOT_FOUND, ok
 from app.core.security import get_current_user, sign_file_url
+from app.core.tenant import get_user_tenant_id
 from app.infra.database import get_db
 from app.models.question import WrongQuestion
 from app.models.user import User
@@ -52,7 +53,14 @@ def export_paper(
         include_image=payload.include_image,
     )
     friendly_name = f"{payload.title.strip()}.{payload.format}"
-    download_url = sign_file_url(f"{base_url}?download_name={quote(friendly_name)}") or base_url
+    download_url = (
+        sign_file_url(
+            f"{base_url}?download_name={quote(friendly_name)}",
+            tenant_id=get_user_tenant_id(current_user),
+            user_id=current_user.id,
+        )
+        or base_url
+    )
 
     return ok(
         {

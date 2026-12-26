@@ -1,664 +1,111 @@
-"""离线结构化「考点—解法—最优策略」知识规则库（覆盖 8 大学科 113 类高频考试题型）。"""
+"""离线结构化「考点—解法—最优策略」知识规则库加载器（8 大学科 113 类高频题型，数据已外置为 JSON 资产）。"""
 
-from app.services.knowledge_rules_ext import EXTRA_OFFLINE_KNOWLEDGE_RULES
+from collections.abc import Callable
+from functools import lru_cache
+import json
+from pathlib import Path
+import re
+
+from pydantic import BaseModel, Field, ValidationError
+
 from app.services.knowledge_rules_types import KnowledgeMethodRule, SolutionMethod
 
-# 基础 6 大学科 39 类核心高频考试题型规则（底部与扩展 74 类聚合构成 8 学科 113 类）
-_BASE_OFFLINE_KNOWLEDGE_RULES: list[KnowledgeMethodRule] = [
-    # ==================== 一、高等数学（13 类） ====================
-    KnowledgeMethodRule(
-        rule_id="math_sym_definite_integral",
-        subject="高等数学",
-        title="对称区间定积分化简与计算",
-        keywords=("定积分", "对称区间", "奇函数", "偶函数", "绝对值", "根号", "1+x"),
-        strong_patterns=(r"定积分.*(\|x\||1\+x|奇|对称|-1|x\^3)", r"[-－]\s*1.*1.*dx"),
-        associated_knowledge=("定积分对称区间奇偶性（奇零偶倍）", "绝对值函数分段拆解", "第一类换元（凑微分）"),
-        available_methods=(
-            SolutionMethod("对称区间奇偶性化简 + 凑微分法", "积分区间关于原点对称（如 [-a, a]）", "先拆分奇偶项消去奇函数，偶函数化为 2 倍 [0, a] 后直接凑微分"),
-            SolutionMethod("去绝对值分段直接积分", "含 |x| 或分段点清晰", "在 x=0 处拆成 [-a,0] 与 [0,a] 分别去绝对值求原函数"),
-            SolutionMethod("三角换元法", "分母含 √(1+x²) 或 √(a²-x²)", "令 x = tan t 或 x = a sin t 去根号"),
-        ),
-        best_method_name="对称区间奇偶性化简 + 凑微分法",
-        best_method_reason="奇函数项直接归零可省去一半计算量，偶函数转到 [0, a] 后自动去掉 |x| 符号，再用凑微分一步出结果，最省时且不易算错符号。",
-        best_method_steps="① 检查积分区间是否对称并拆开被积函数；② 判奇偶：奇函数积分=0，偶函数=2∫₀ᵃ；③ 针对 x/√(1+x²) 凑 d(1+x²)=2xdx 直接用幂函数公式代入上下限。",
-        error_diagnosis="切忌忘记在 [0, a] 上把 |x| 化为 x，且凑微分 d(1+x²) 时注意补齐系数 1/2。",
-        tag_hints=("不定积分", "换元积分法", "定积分"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_integral_comparison",
-        subject="高等数学",
-        title="含三角函数/参数定积分大小比较",
-        keywords=("从小到大", "顺序排列", "大小", "比较", "sinx", "cosx", "k=", "ik", "i1", "i2", "i3"),
-        strong_patterns=(r"(从小到大|顺序排列|比较大小)", r"i[_\s]?[123k].*sin.*dx"),
-        associated_knowledge=("定积分保号性与单调性", "定积分区间可加性", "平移换元化至同区间 [0, π]", "对称区间公式"),
-        available_methods=(
-            SolutionMethod("区间拆分相减 + 平移换元判号法", "积分上限呈等差/周期递增（如 π, 2π, 3π）", "计算 I₂-I₁、I₃-I₂ 判断相邻大小，再平移至 [0, π] 比较 I₃ 与 I₁"),
-            SolutionMethod("被积函数逐段正负放缩法", "sin x 在 [0,π] 为正、[π,2π] 为负且乘以单调正因子", "利用 e^(x²) 严格递增判断正负半周期面积绝对值大小"),
-            SolutionMethod("图像面积几何直觉法", "正弦波与指数包络线乘积", "画 sin x 波形观察各周期振幅递增规律快速定序"),
-        ),
-        best_method_name="区间拆分相减 + 平移换元判号法",
-        best_method_reason="逻辑严密且无估值误差：先用相邻差值秒判 I₂<I₁、I₃>I₂，再用平移换元把 I₃-I₁ 合并到同一区间 [0,π] 即可严格证明 I₃>I₁。",
-        best_method_steps="① 用区间可加性写出 I₂-I₁=∫_π^{2π}（负值）得 I₂<I₁；② 写 I₃-I₂=∫_{2π}^{3π}（正值）得 I₃>I₂；③ 对 I₃-I₁=∫_π^{3π} 令 t=x-2π 合并到 [0,π]，因 e^{(2π+t)²}>e^{(2π-t)²} 得 I₃>I₁，从而 I₂<I₁<I₃。",
-        error_diagnosis="仅比较相邻项 I₂<I₁ 和 I₃>I₂ 还无法确定 I₁ 与 I₃ 的大小，必须补做 I₃-I₁ 的同区间平移比较。",
-        tag_hints=("不定积分", "换元积分法"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_var_upper_limit",
-        subject="高等数学",
-        title="变上限积分极限（含参被积函数）",
-        keywords=("求极限", "lim", "dt", "变上限", "ln(1+", "sin(", "对称区间公式"),
-        strong_patterns=(r"(求极限|lim).*(dt|变上限|∫)", r"ln\(1\+x"),
-        associated_knowledge=("变上限积分求导公式", "变量代换分离积分内参数 x", "等价无穷小替换", "洛必达法则"),
-        available_methods=(
-            SolutionMethod("先换元分离参数 x + 等价无穷小 + 洛必达法则", "被积函数内部同时出现极限变量 x 与积分变量 t", "先令 u=xt 将 x 提出积分外，再用等价无穷小化简分母后洛必达求导"),
-            SolutionMethod("被积函数泰勒展开后逐项积分", "积分上限趋近 0 且被积函数易展开", "将 sin(x²t²) 展开为 x²t² + o(...) 直接积分比阶"),
-            SolutionMethod("积分中值定理放缩", "非负连续函数乘积型变上限积分", "提取连续函数值 f(ξ) 后求极限"),
-        ),
-        best_method_name="先换元分离参数 x + 等价无穷小 + 洛必达法则",
-        best_method_reason="最通用且不容易出错：被积函数含 x 时不能直接对积分上限求导，先做 u=xt 换元把 x 移到积分号外，再用分母 ln(1+x⁵)~x⁵ 配合一次洛必达即得结果。",
-        best_method_steps="① 令 u=xt（dt=du/x）将积分化为 (1/x)∫₀^{x²} sin(u²)du；② 分母等价替换 ln(1+x⁵) ~ x⁵，总分母化为 x⁶；③ 对 0/0 型用洛必达法则，分子求导得 sin(x⁴)·2x，再等价替换得 2x⁵/(6x⁵)=1/3。",
-        error_diagnosis="头号雷区：被积函数含 x 时严禁直接套用变上限求导，必须先通过换元将 x 与 t 彻底分离！",
-        tag_hints=("极限与连续", "洛必达法则", "等价无穷小替换"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_indefinite_arctan_exp",
-        subject="高等数学",
-        title="指数/根式与反三角函数不定积分",
-        keywords=("不定积分", "arctan", "arcsin", "arccos", "lnx", "e^x", "分部积分"),
-        strong_patterns=(r"不定积分.*(arctan|arcsin|ln|e\^x|ex)", r"arctan.*dx"),
-        associated_knowledge=("分部积分法（反对幂指三选 u 顺序）", "第一类换元（凑微分 de^x）", "第二类根式换元去根号"),
-        available_methods=(
-            SolutionMethod("先凑微分再分部积分法", "含 e^x 与反三角/对数函数相乘", "先把 e^x dx 凑成 de^x，再按「反对幂指三」将 arctan 设为 u 分部积分"),
-            SolutionMethod("整体根式换元法", "含 √(e^x-1) 等复杂根式", "令 t=√(e^x-1)，反解 e^x=t²+1、dx=2t/(t²+1)dt 化为标准有理/反三角积分"),
-            SolutionMethod("分部积分后凑分母微分", "降幂后剩余简单无理分式", "利用 d(√u) = du/(2√u) 直接写出原函数"),
-        ),
-        best_method_name="先凑微分 de^x + 分部积分法",
-        best_method_reason="结构紧凑、无需回代复杂反函数：先凑 de^x 后对 arctan√(e^x-1) 求导，恰好把 (1+(e^x-1))=e^x 与分子 e^x 完美约掉，瞬间化简成最简根式积分！",
-        best_method_steps="① 凑微分写成 ∫arctan√(e^x-1) d(e^x)；② 分部积分：u=arctan√(e^x-1), dv=d(e^x)；③ 求导后 e^x 与分母 1+(e^x-1) 约去，剩余 -∫1/(2√(e^x-1)) d(e^x-1) = -√(e^x-1) + C。",
-        error_diagnosis="分部积分公式 uv - ∫vdu 容易算错中间正负号；复合求导时不要漏乘内层 √(e^x-1) 的导数；最后别漏写 +C。",
-        tag_hints=("不定积分", "分部积分法", "换元积分法"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_improper_integral_wallis",
-        subject="高等数学",
-        title="无穷限反常积分与华莱士公式",
-        keywords=("反常积分", "无穷", "+∞", "华莱士", "tant", "1+x2", "x^2", "sec"),
-        strong_patterns=(r"反常积分", r"1\s*\+\s*x\^?2.*dx"),
-        associated_knowledge=("无穷限反常积分定义与计算", "三角代换 x=tan t", "华莱士（Wallis/点火）公式", "反常积分收敛性"),
-        available_methods=(
-            SolutionMethod("三角代换 x=tan t + 华莱士点火公式", "被积函数含 (1+x²)ⁿ 且区间为 [0, +∞)", "令 x=tan t 将 [0,+∞) 映射为 [0,π/2)，化为 sin/cos 幂次后直接套华莱士公式"),
-            SolutionMethod("分部积分递推降幂法", "分母幂次较高但无需转三角函数", "凑 d(1+x²) 逐次降低分母次数"),
-            SolutionMethod("倒代换 x=1/t 化简法", "分子分母次数对称时使用", "令 x=1/t 与原积分相加消元"),
-        ),
-        best_method_name="三角代换 x=tan t + 华莱士点火公式",
-        best_method_reason="遇到 [0,+∞) 上分母为 (1+x²)ⁿ 的反常积分，令 x=tan t 会把 dx=sec²t dt 与分母高次 sec²ⁿt 直接抵消，再用华莱士公式 30 秒出精确结果。",
-        best_method_steps="① 令 x=tan t（dx=sec²t dt），积分限 x∈[0,+∞) 变为 t∈[0,π/2)；② 化简为 ∫₀^{π/2} sin²t·cos⁴t dt = ∫cos⁴t dt - ∫cos⁶t dt；③ 套用华莱士公式计算差值即得 π/32。",
-        error_diagnosis="华莱士公式对偶数次幂必须在末尾乘 π/2，奇数次幂乘 1，切勿记混；换元后必须同步修改积分上下限。",
-        tag_hints=("不定积分", "换元积分法"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_standard_limit",
-        subject="高等数学",
-        title="未定式函数极限（0/0、∞/∞、1^∞）",
-        keywords=("极限", "lim", "无穷小", "sinx", "cosx", "tanx", "1^", "洛必达", "泰勒"),
-        strong_patterns=(r"(求极限|lim_?\{?x)",),
-        associated_knowledge=("泰勒展开（麦克劳林公式）", "等价无穷小替换（乘除可用、加减慎用）", "洛必达法则", "重要极限与幂指函数化 e^ln"),
-        available_methods=(
-            SolutionMethod("泰勒展开法（万能保底）", "分子分母含加减抵消项（如 sin x - x）", "按分母阶数展开至同阶即可一眼读出系数比"),
-            SolutionMethod("等价无穷小 + 洛必达法则", "乘除因子为主、求导后形式变简单", "先消去乘除等价因子，再对 0/0 型求导"),
-            SolutionMethod("幂指函数 e^{v ln u} 转化法", "1^∞、0^0、∞^0 型极限", "化为 exp(lim v·(u-1)) 再按 0/0 型处理"),
-        ),
-        best_method_name="乘除先等价替换 + 加减用泰勒展开（或洛必达）",
-        best_method_reason="加减法中直接等价无穷小极易消错高阶项，而泰勒展开到与分母同阶一次成型，既稳又快。",
-        best_method_steps="① 先判断未定式类型并分离非零乘除因子；② 乘除项用等价无穷小化简；③ 含 sinx-x 等加减抵消结构时优先泰勒展开至分母同阶，直接约分得极限。",
-        error_diagnosis="严禁在加减项中随意做等价无穷小替换（仅当两项极限之比不为 -1 时才成立）；每次使用洛必达前必须确认仍满足 0/0 或 ∞/∞。",
-        tag_hints=("极限与连续", "洛必达法则", "等价无穷小替换"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_continuity_diff",
-        subject="高等数学",
-        title="函数连续性与可导性判定",
-        keywords=("连续", "可导", "间断点", "左右导数", "分段函数", "光滑"),
-        associated_knowledge=("连续定义（极限值=函数值）", "可导必连续、连续未必可导", "分段点用导数定义求左右导数"),
-        available_methods=(
-            SolutionMethod("定义法（左右极限 + 左右导数）", "分段函数分界点或含绝对值点", "分别算左、右极限判连续，再按导数定义算左、右导数判可导"),
-            SolutionMethod("反例排除法（选择题秒杀）", "概念判断类选择题", "牢记 y=|x| 在 x=0 处连续但不可导等经典反例"),
-        ),
-        best_method_name="定义法（分界点） / 经典反例排除法（选择题）",
-        best_method_reason="概念题用 y=|x| 等反例 5 秒排错；计算题在分段点直接用导数定义可避免错误套用求导公式。",
-        best_method_steps="① 确认考察点是否为分段点或绝对值零点；② 先判左极限=右极限=函数值（连续）；③ 再用定义计算 f'₊(x₀) 与 f'₋(x₀) 是否相等。",
-        error_diagnosis="分段点处切忌先对表达式求导再取极限（导函数极限不存在不代表该点不可导），应回归导数定义。",
-        tag_hints=("极限与连续", "导数与微分"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_implicit_derivative",
-        subject="高等数学",
-        title="隐函数与参数方程求导",
-        keywords=("隐函数", "dy/dx", "方程", "确定", "切线", "法线", "参数方程"),
-        associated_knowledge=("复合函数链式求导法则", "隐函数求导法（把 y 视为 x 的函数）", "对数求导法"),
-        available_methods=(
-            SolutionMethod("方程两边直接对 x 求导法", "标准隐函数方程 F(x,y)=0", "遇 y 求导时务必乘上 y'，再解出 y' 表达式"),
-            SolutionMethod("全微分不变性法", "多乘积/复杂嵌套方程", "两边取全微分 dF=0，整理出 dy/dx"),
-            SolutionMethod("偏导公式法 -Fₓ/Fᵧ", "填空或直接求切线斜率", "分别求偏导 Fₓ 与 Fᵧ 直接作比取负"),
-        ),
-        best_method_name="方程两边直接对 x 求导（或公式 -Fₓ/Fᵧ）",
-        best_method_reason="公式法 -Fₓ/Fᵧ 一步成型极不易丢项，直接求导法便于顺势继续求二阶导数 y''。",
-        best_method_steps="① 移项写成 F(x,y)=0；② 牢记 xy、sin(xy) 等含乘积项须用乘法法则 (xy)'=y+xy'；③ 合并含 y' 的项解出 dy/dx。",
-        error_diagnosis="最高频失误：对含 y 的复合项求导忘记乘 y'，或对 sin(xy) 求导漏用乘积法则。",
-        tag_hints=("导数与微分", "隐函数求导"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_mean_value",
-        subject="高等数学",
-        title="微分中值定理证明题（罗尔 / 拉格朗日 / 柯西）",
-        keywords=("中值定理", "罗尔", "拉格朗日", "柯西", "证明", "存在", "ξ"),
-        associated_knowledge=("罗尔定理（构造辅助函数）", "拉格朗日中值定理", "柯西中值定理", "零点定理与介值定理"),
-        available_methods=(
-            SolutionMethod("微分方程还原构造辅助函数 + 罗尔定理", "结论仅含单个 ξ 且同时出现 f(ξ) 与 f'(ξ)", "将 ξ 换回 x，解对应微分方程得辅助函数 F(x)"),
-            SolutionMethod("双中值拉格朗日 / 柯西中值定理", "结论含两个中值 ξ, η 或两个函数 f, g", "在子区间分别套用拉格朗日或直接对 f, g 用柯西定理"),
-        ),
-        best_method_name="还原法构造辅助函数 + 罗尔定理",
-        best_method_reason="90% 单中值证明题均可靠「f'/f → ln f」「f'+kf → e^{kx}f」等标准模板迅速反推出辅助函数。",
-        best_method_steps="① 观察结论中 f(ξ) 与 f'(ξ) 的组合形式；② 构造满足两端点相等的 F(x)；③ 验证连续可导条件并应用罗尔定理得 F'(ξ)=0。",
-        error_diagnosis="证明题必须写全「在闭区间连续、在开区间可导」前提条件，否则扣步骤分。",
-        tag_hints=("导数与微分", "中值定理"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_multivar_extrema",
-        subject="高等数学",
-        title="多元函数偏导数与条件极值",
-        keywords=("偏导", "全微分", "极值", "拉格朗日乘数", "驻点", "二阶偏导"),
-        associated_knowledge=("多元复合函数链式法则", "无条件极值判别（AC-B²）", "拉格朗日乘数法"),
-        available_methods=(
-            SolutionMethod("拉格朗日乘数法", "带等式约束 φ(x,y)=0 求最值", "构造 L=f+λφ，令偏导全为 0 联立求解"),
-            SolutionMethod("代入消元转一元函数法", "约束方程容易显式解出 y=g(x)", "直接消元后用一元求导秒解"),
-        ),
-        best_method_name="简单约束先代入消元，复杂对称约束用拉格朗日乘数法",
-        best_method_reason="能显式消元时转一元极值计算量最小；对称约束（如球面/椭球面）用拉格朗日乘数法结构最整齐。",
-        best_method_steps="① 列出目标函数与约束条件；② 构造 L(x,y,λ) 并求一阶偏导组；③ 利用方程对称性消去 λ 求出所有驻点并比较函数值。",
-        error_diagnosis="求无条件极值时别忘验证 AC-B²>0 判定极值类型，且实际应用题常需核对边界值。",
-        tag_hints=("导数与微分",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_double_integral",
-        subject="高等数学",
-        title="二重积分计算与极坐标变换",
-        keywords=("二重积分", "dxdy", "极坐标", "积分次序", "积分区域"),
-        associated_knowledge=("直角坐标 X 型/Y 型区域划分", "极坐标变换（别漏雅可比因子 r）", "轮换对称性与奇偶对称性"),
-        available_methods=(
-            SolutionMethod("极坐标变换法", "积分区域为圆/圆环/扇形，或被积函数含 x²+y²", "令 x=r cosθ, y=r sinθ, dxdy=r dr dθ"),
-            SolutionMethod("交换积分次序法", "原累次积分内层积不出初等函数（如 sin(y²)、e^{x²}）", "画出积分区域草图后改写外内层限"),
-        ),
-        best_method_name="遇圆域/x²+y² 用极坐标，遇积不出原函数先交换积分次序",
-        best_method_reason="选对坐标系与次序往往能把积不出来的难题变成一次多项式口算题。",
-        best_method_steps="① 先画积分区域 D 的草图并检查对称性；② 判断用直角坐标还是极坐标；③ 极坐标下务必乘上面积元素 r。",
-        error_diagnosis="极坐标变换最高频低级错误：忘记乘雅可比行列式 r！",
-        tag_hints=("不定积分",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_ode",
-        subject="高等数学",
-        title="常微分方程求解（一阶线性 / 二阶常系数）",
-        keywords=("微分方程", "通解", "特解", "y''", "y'", "特征方程", "齐次"),
-        associated_knowledge=("可分离变量方程", "一阶线性非齐次通解公式", "二阶常系数特征方程与待定特解"),
-        available_methods=(
-            SolutionMethod("标准类型识别 + 套通解公式", "一阶线性 y'+P(x)y=Q(x)", "直接套用 y=e^{-∫Pdx}(∫Qe^{∫Pdx}dx+C)"),
-            SolutionMethod("特征方程 + 待定系数法", "二阶常系数线性微分方程", "先求特征根定齐次通解，再按右端形式设特解 y*"),
-        ),
-        best_method_name="先判方程阶数与类型，再套对应通解公式 / 特征根法",
-        best_method_reason="微分方程套路高度固定，准确识别类型即完成 80%。",
-        best_method_steps="① 判断是一阶可分离、一阶线性、伯努利还是二阶常系数；② 求齐次通解；③ 若为非齐次，根据右端项是否与特征根重根确定 x^k 乘子设特解。",
-        error_diagnosis="设二阶非齐次特解时若 α 是特征方程的 k 重根，必须乘以 x^k，否则代入后会出现 0=非零矛盾。",
-        tag_hints=("不定积分",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="math_series",
-        subject="高等数学",
-        title="无穷级数敛散性判别与幂级数求和",
-        keywords=("级数", "收敛", "发散", "收敛半径", "收敛域", "幂级数", "泰勒"),
-        associated_knowledge=("正项级数比值/根值/比较判别法", "莱布尼茨交错级数判别", "幂级数逐项求导与积分求和"),
-        available_methods=(
-            SolutionMethod("先查通项趋零 + 比值/比较判别法", "正项级数敛散性", "含阶乘/指数优先比值法，含多项式分式优先等价比较 p-级数"),
-            SolutionMethod("逐项求导/积分化归几何级数", "幂级数求和函数", "消去分子/分母中的 n 化为 ∑xⁿ=1/(1-x)"),
-        ),
-        best_method_name="敛散性先看阶乘用比值、看分式用等价比较；求和用先导后积",
-        best_method_reason="分类清晰、一步命中对应判别法，避免反复试错。",
-        best_method_steps="① 敛散题先查 lim uₙ 是否为 0；② 幂级数求收敛域务必单独检验两个端点；③ 求和函数注意保留常数项并回代积分。",
-        error_diagnosis="求幂级数收敛域最容易漏检区间左右端点的敛散性！",
-        tag_hints=("极限与连续",),
-    ),
+DEFAULT_RULES_JSON_PATH = Path(__file__).resolve().parents[1] / "data" / "knowledge_rules_113.json"
 
-    # ==================== 二、数据结构（7 类） ====================
-    KnowledgeMethodRule(
-        rule_id="ds_binary_tree_traversal",
-        subject="数据结构",
-        title="二叉树遍历序列与树结构性质",
-        keywords=("二叉树", "前序", "中序", "后序", "遍历", "左孩子", "右孩子", "叶子节点"),
-        associated_knowledge=("前序(根左右) / 中序(左根右) / 后序(左右根)定义", "由前+中或后+中唯一确定二叉树", "二叉树度与节点数关系 n₀=n₂+1"),
-        available_methods=(
-            SolutionMethod("极小 3 节点特例手推法（选择题最快）", "概念/充要条件选择题", "画 3 个节点的链状树（全左斜/全右斜）直接验证选项"),
-            SolutionMethod("递归分治还原二叉树法", "已知前序+中序求后序序列", "前序定根，中序按根切分左右子树递归还原"),
-        ),
-        best_method_name="选择题用 3 节点特例手推，还原题用「前/后定根 + 中序切分」",
-        best_method_reason="画 3 个节点手推 10 秒内绝对不会把前/中/后序记反，还原题按根切分逻辑 100% 确定。",
-        best_method_steps="① 默写遍历顺序（前:根左右、中:左根右、后:左右根）；② 对比重合条件（如前=中说明无左子树，中=后说明无右子树）；③ 用 3 节点小树验证。",
-        error_diagnosis="最容易把前序与后序的对称结论混淆；注意前序+后序无法唯一确定普通二叉树。",
-        tag_hints=("二叉树", "前中后序遍历"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="ds_sorting",
-        subject="数据结构",
-        title="内部排序算法时间/空间复杂度与稳定性",
-        keywords=("排序", "快速排序", "归并", "堆排序", "希尔", "冒泡", "时间复杂度", "稳定性", "最坏"),
-        associated_knowledge=("快排平均 O(n log n) 与最坏有序 O(n²)", "归并稳定 O(n log n) 空间 O(n)", "堆排不稳定 O(n log n) 空间 O(1)"),
-        available_methods=(
-            SolutionMethod("「快选希堆」不稳定口诀速判法", "复杂度与稳定性选择题", "记住不稳定的 4 种排序（快排、选择、希尔、堆排），其余主流均稳定"),
-            SolutionMethod("最坏输入构造分析法", "分析快排/插排边界性能", "快排遇已基本有序且选首尾作枢轴退化为 O(n²)，递归栈深 O(n)"),
-        ),
-        best_method_name="口诀速判稳定性 + 枢轴划分树分析复杂度",
-        best_method_reason="排序高频考点集中在「最坏复杂度、稳定性、初始序列敏感性」三张表，精准记忆即可秒答。",
-        best_method_steps="① 确认考察「平均」还是「最坏」时间复杂度；② 快排最坏 O(n²) 出现在每次划分极不均匀（基本有序）时；③ 核对是否要求稳定排序。",
-        error_diagnosis="注意区分「快速排序平均 O(n log n)」与「最坏 O(n²)」，不要把归并排序和快排的最坏复杂度记混。",
-        tag_hints=("排序", "线性表"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="ds_shortest_path",
-        subject="数据结构",
-        title="图论单源/多源最短路径（Dijkstra / Floyd）",
-        keywords=("最短路径", "dijkstra", "迪杰斯特拉", "floyd", "负权", "贪心", "单源"),
-        associated_knowledge=("Dijkstra 贪心策略与非负边权前提", "最小堆优化复杂度 O((V+E)log V)", "Bellman-Ford / SPFA 处理负权边", "Floyd O(V³) 全源最短路"),
-        available_methods=(
-            SolutionMethod("前提条件排查法（概念选择题）", "判断算法适用范围", "检查是否存在负权边或负权环：Dijkstra 严禁负权边，Floyd 允许负权边但不允许负权环"),
-            SolutionMethod("dist/path 表格模拟松弛法", "手算最短路径过程题", "每轮选未访问最小 dist[u]，遍历邻边执行松弛更新"),
-        ),
-        best_method_name="前提条件排查法 + dist 表格逐轮松弛",
-        best_method_reason="Dijkstra 能否处理负权边是考研/期末第一高频陷阱，紧扣「已确定集合不再回溯」即可秒破。",
-        best_method_steps="① 检查边权是否全部非负；② 核对复杂度（邻接矩阵 O(V²)，邻接表+堆 O((V+E)log V)）；③ 模拟题按轮列出 S 集合与 dist 数组。",
-        error_diagnosis="切记：Dijkstra 一旦将顶点加入已确定集合就不会再松弛更新，因此遇到负权边会得出错误最短路！",
-        tag_hints=("图论", "最短路径 Dijkstra"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="ds_mst_graph",
-        subject="数据结构",
-        title="图的连通性与最小生成树（Prim / Kruskal）",
-        keywords=("生成树", "连通", "无向图", "边数", "prim", "kruskal", "最小生成树", "极大连通"),
-        associated_knowledge=("n 顶点连通图生成树恰有 n-1 条边", "Prim 适合稠密图（加点法）", "Kruskal 适合稀疏图（加边+并查集判环）"),
-        available_methods=(
-            SolutionMethod("树性质直接计数法", "顶点数、边数、连通分量关系题", "直接套用「树边数 = 顶点数 - 1」「森林边数 = n - 连通分量数」"),
-            SolutionMethod("Prim 加点 / Kruskal 选最小边法", "求最小生成树权值与过程", "按权值升序选不构成环的 n-1 条边"),
-        ),
-        best_method_name="图树边数公式法 / Kruskal 贪心选边判环法",
-        best_method_reason="生成树本质是极小连通子图，边数严格等于 n-1；手算 MST 时用 Kruskal 按权值从小到大排最不容易漏边。",
-        best_method_steps="① 明确顶点数 n 与连通性；② 记住无向连通图生成树必有 n-1 条边、删任意一边即不连通；③ 手算 MST 优先按边权排序并随时判环。",
-        error_diagnosis="区分「极大连通子图（连通分量）」与「极小连通子图（生成树）」，一字之差含义完全不同。",
-        tag_hints=("图论",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="ds_stack_queue_list",
-        subject="数据结构",
-        title="栈、队列与链表操作特性",
-        keywords=("栈", "队列", "链表", "后进先出", "先进先出", "出栈", "循环队列", "反转"),
-        associated_knowledge=("栈 LIFO 后进先出与卡特兰出栈序列", "循环队列判空/判满公式", "单链表指针修改先后顺序"),
-        available_methods=(
-            SolutionMethod("栈序逆序排除法", "判断合法出栈序列", "任意出栈元素之后、比它早入栈的所有元素必须按逆序出栈"),
-            SolutionMethod("画图三指针追踪法", "链表反转、插入与删除", "画出 prev / curr / next 三指针，先保后继再断链"),
-        ),
-        best_method_name="出栈序列逆序规律速判 / 链表三指针画图法",
-        best_method_reason="不需要完整模拟所有压栈步骤，直接看大元素后面小元素是否降序即可 5 秒判错；链表画指针图可杜绝断链。",
-        best_method_steps="① 栈题检查每个出栈元素后更小元素的相对次序；② 循环队列牢记长度 (rear-front+N)%N；③ 链表改指针先保存 curr.next。",
-        error_diagnosis="单链表插入/删除最常见错误是先改头指针导致后续节点丢失；循环队列空与满区分需牺牲一个单元或加 size 变量。",
-        tag_hints=("线性表", "链表反转", "栈与队列"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="ds_bst_avl_search",
-        subject="数据结构",
-        title="二叉搜索树（BST）、AVL 平衡树与查找算法",
-        keywords=("二叉搜索树", "二叉排序树", "avl", "平衡二叉树", "折半查找", "二分", "哈希", "散列"),
-        associated_knowledge=("BST 中序遍历严格有序", "AVL 失衡四旋转（LL/RR/LR/RL）", "折半查找判定树与 ASL 计算", "哈希冲突处理"),
-        available_methods=(
-            SolutionMethod("中序有序性验证法", "BST 概念与构造", "左子树全部 < 根 < 右子树全部，中序遍历必为递增序列"),
-            SolutionMethod("最小失衡子树判定旋转法", "AVL 插入调整", "找到离新节点最近的 |BF|=2 祖先，按插入路径两步定 LL/RR/LR/RL"),
-        ),
-        best_method_name="中序递增性质 + 最小失衡子树定位法",
-        best_method_reason="抓住 BST 全局有序（不仅是直接左右孩子）与 AVL 只调最小失衡子树两大核心，难题迎刃而解。",
-        best_method_steps="① BST 验证必须保证左子树最大值 < 根 < 右子树最小值；② 二分查找要求顺序存储且关键字有序；③ 算查找 ASL 注意区分成功与失败。",
-        error_diagnosis="BST 常见坑：仅满足「左孩子<根<右孩子」不一定是 BST，必须整棵左子树所有节点都小于根。",
-        tag_hints=("二叉树", "平衡二叉树"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="ds_topo_aoe",
-        subject="数据结构",
-        title="拓扑排序与 AOE 关键路径",
-        keywords=("拓扑", "有向无环", "dag", "关键路径", "入度", "aoe", "aov"),
-        associated_knowledge=("AOV 网入度为 0 顶点依次输出", "拓扑排序判有向环", "AOE 网最晚与最早发生时间相等构成关键活动"),
-        available_methods=(
-            SolutionMethod("零入度队列剥离法", "求拓扑序列或判环", "反复取入度为 0 顶点输出并减邻接点入度，输出数 < n 说明有环"),
-            SolutionMethod("正推 ve + 逆推 vl 表格法", "求关键路径长度与关键活动", "正推取 max 算 ve，逆推取 min 算 vl，找 e(i)=l(i)"),
-        ),
-        best_method_name="零入度剥离法 / 正推 max 逆推 min 算关键路径",
-        best_method_reason="严格按表格正反两遍推演，绝不会算错关键活动与总工期。",
-        best_method_steps="① 统计所有顶点入度；② 关键路径即源点到汇点的最长路径；③ 缩短工期必须同时压缩所有关键路径上的公共活动。",
-        error_diagnosis="若存在多条并列关键路径，仅缩短其中一条上的非公共活动并不能缩短整个工程总工期！",
-        tag_hints=("图论", "拓扑排序"),
-    ),
 
-    # ==================== 三、大学物理（6 类） ====================
-    KnowledgeMethodRule(
-        rule_id="phy_momentum",
-        subject="大学物理",
-        title="动量守恒、冲量与碰撞问题",
-        keywords=("动量", "守恒", "质点系", "合外力", "碰撞", "冲量", "反冲"),
-        associated_knowledge=("质点系动量守恒条件（合外力=0）", "完全弹性碰撞 vs 非弹性碰撞机械能变化", "动量定理矢量分解"),
-        available_methods=(
-            SolutionMethod("守恒条件分级判定法", "区分动量守恒与机械能守恒", "合外力=0 ⇒ 总动量守恒；内力做功不改变总动量但可能改变机械能"),
-            SolutionMethod("分量守恒方程联立法", "二维碰撞或某方向外力为零", "仅在合外力为零的坐标轴方向列动量守恒方程"),
-        ),
-        best_method_name="守恒条件严格判别 + 分方向矢量投影",
-        best_method_reason="物理概念题最常混考「动量守恒 vs 机械能守恒」：内力成对出现冲量和为零，绝不影响总动量，但非保守内力会消耗机械能。",
-        best_method_steps="① 划定研究系统并画受力分析图；② 判断合外力（或某方向合外力）是否为零；③ 核对是否有非保守内力做功以判断机械能是否守恒。",
-        error_diagnosis="切记：动量守恒时内力可以做功（如爆炸、非弹性碰撞），因此机械能不一定守恒！",
-        tag_hints=("力学", "动量守恒"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="phy_rigid_body",
-        subject="大学物理",
-        title="刚体定轴转动、转动惯量与角动量",
-        keywords=("刚体", "转动惯量", "圆盘", "圆环", "细杆", "力矩", "角加速度", "角动量"),
-        associated_knowledge=("常见刚体转动惯量（圆盘 1/2 mR²、圆环 mR²、实心球 2/5 mR²、细杆 1/12 mL²）", "平行轴定理 J=Jc+md²", "转动定律 M=Jα"),
-        available_methods=(
-            SolutionMethod("标准转动惯量 + 平行轴定理法", "求常见刚体绕中心轴或偏心轴的 J", "先写过质心轴公式 Jc，偏离距离 d 时加 md²"),
-            SolutionMethod("微元积分法 ∫r²dm", "非均匀或非常规形状刚体", "取质量微元 dm=λdr 或 σ2πrdr 积分"),
-            SolutionMethod("牛顿第二定律 + 转动定律联立", "滑轮绳索系统动力学", "平动列 F=ma、转动列 M=Jα、辅以无滑约束 a=αR"),
-        ),
-        best_method_name="标准公式速记 + 平行轴定理（联立 M=Jα）",
-        best_method_reason="掌握 4 个标准质心转动惯量加平行轴定理可覆盖 90% 考试题，微元积分作为非常规密度兜底。",
-        best_method_steps="① 认清几何体（圆盘 1/2、圆环 1、实心球 2/5、细杆中轴 1/12 端轴 1/3）；② 确认转轴是否过质心，否则加 md²；③ 动力学题补足 a=αR 约束方程。",
-        error_diagnosis="最高频记混点：均匀圆盘是 1/2 mR²，细圆环是 mR²，实心球是 2/5 mR²；注意题目给的是半径还是直径！",
-        tag_hints=("力学", "刚体转动"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="phy_gauss_electrostatics",
-        subject="大学物理",
-        title="静电场高斯定理与电通量分析",
-        keywords=("高斯定理", "电场强度", "电通量", "电荷", "高斯面", "静电场", "电势"),
-        associated_knowledge=("高斯定理 ∮E·dS = Σq内/ε₀", "场强 E 由面内+面外全部电荷共同产生", "电通量仅取决于面内包围电荷"),
-        available_methods=(
-            SolutionMethod("对称高斯面直接求 E 法", "球对称、柱对称、无限大平面电荷分布", "选等场强高斯面把 E 提出积分号直接解出"),
-            SolutionMethod("通量与场强贡献源区分法", "静电学概念辨析与简答题", "明确区分：通量只看 q内，场强 E 是内外所有电荷叠加"),
-        ),
-        best_method_name="对称性选高斯面 + 严格区分「通量 vs 场强」来源",
-        best_method_reason="抓住高斯定理的对称性前提与「通量看内、场强看全」铁律，概念题和计算题都能一步到位。",
-        best_method_steps="① 判断电荷分布是否具有球/柱/面对称；② 选闭合高斯面使 E 垂直或平行面元；③ 计算面内净电荷代数和 Σq内。",
-        error_diagnosis="千万别把「电通量为零」等价于「高斯面上处处场强 E=0」，面外电荷依然会产生非零场强。",
-        tag_hints=("电磁学", "高斯定理"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="phy_em_induction",
-        subject="大学物理",
-        title="法拉第电磁感应与动生/感生电动势",
-        keywords=("电磁感应", "法拉第", "磁通量", "感应电动势", "楞次", "切割磁感线", "涡旋电场"),
-        associated_knowledge=("法拉第定律 ε = -dΦ/dt", "动生电动势 ε = ∫(v×B)·dl", "楞次定律判方向"),
-        available_methods=(
-            SolutionMethod("动生公式 ∫(v×B)·dl 直接积分", "导体棒在磁场中平动或转动切割磁感线", "沿棒长对 v×B 积分，转动棒直接用 1/2 BωL²"),
-            SolutionMethod("磁通量变化率法 -dΦ/dt", "闭合回路面积或磁场 B 随时间变化", "先写出 Φ(t)=∫B·dS 再对 t 求导"),
-        ),
-        best_method_name="导体棒切割用 (v×B)·dl，闭合回路变磁场用 -dΦ/dt",
-        best_method_reason="非闭合导体棒用动生公式最直观不需构想假回路；磁场随时间变化时用法拉第通量求导最稳。",
-        best_method_steps="① 区分是动生（导体动）还是感生（B 随 t 变）；② 用右手定则或楞次定律单独校核电动势正负极指向。",
-        error_diagnosis="导体棒绕端点转动切割磁感线时各点线速度不同，不能直接用 BLv，必须积分得 1/2 BωL²。",
-        tag_hints=("电磁学", "法拉第电磁感应"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="phy_thermo",
-        subject="大学物理",
-        title="热力学第一/第二定律与循环效率",
-        keywords=("热力学", "卡诺", "绝热", "等温", "等压", "等体", "内能", "效率", "熵"),
-        associated_knowledge=("热力学第一定律 Q=ΔE+A", "理想气体内能仅是温度函数 ΔE=(i/2)νRΔT", "循环效率 η=1-|Q₂|/Q₁"),
-        available_methods=(
-            SolutionMethod("逐过程列 ΔE / A / Q 状态表法", "多段热力学循环计算题", "列出每段过程的 ΔE、做功 A、吸放热 Q，求和算净功与吸热"),
-            SolutionMethod("卡诺定理直接套温标公式", "可逆卡诺循环", "直接用 η = 1 - T₂/T₁（必须用开尔文 K）"),
-        ),
-        best_method_name="逐过程三量（ΔE, A, Q）列表法",
-        best_method_reason="把等体(A=0)、等温(ΔE=0)、绝热(Q=0)三大零项标在表里，算总效率绝不漏算吸热段。",
-        best_method_steps="① 先查分子自由度 i（单原子3、双原子5、多原子6）；② 逐过程算 Q 并只把 Q>0 的过程计入总吸热 Q₁；③ 套 η=A净/Q₁。",
-        error_diagnosis="计算循环效率时分母 Q₁ 只能累加吸热过程（Q>0），不能把净热量代入分母！",
-        tag_hints=("热力学",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="phy_optics_wave",
-        subject="大学物理",
-        title="波动光学（干涉、衍射与光程差）",
-        keywords=("干涉", "衍射", "光程差", "半波损失", "杨氏", "劈尖", "牛顿环", "光栅"),
-        associated_knowledge=("光程 δ=n·r 与半波损失判定（光疏→光密垂直反射）", "双缝干涉明暗纹条件", "光栅方程 d sinθ=kλ 与缺级"),
-        available_methods=(
-            SolutionMethod("光程差 + 半波损失检查法", "薄膜干涉、劈尖、牛顿环", "先算几何光程差 2ne cos i，再看上下两表面折射率判断有无 λ/2 附加光程差"),
-            SolutionMethod("光栅方程与单缝极小联立判缺级", "光栅衍射", "利用 d/a = k/k' 判断缺级级次"),
-        ),
-        best_method_name="光程差公式 + 折射率大小比对判半波损失",
-        best_method_reason="薄膜干涉 90% 的错误出在半波损失，先画 n₁ / n₂ / n₃ 大小关系即可零失误。",
-        best_method_steps="① 写出介质折射率大小关系判断是否有半波损失；② 代入明纹 kλ 或暗纹 (2k+1)λ/2 条件解厚度或条纹间距。",
-        error_diagnosis="注意空气劈尖或牛顿环在接触点处有半波损失，因此中心通常是暗斑（除非介质折射率单调递增）。",
-        tag_hints=("光学",),
-    ),
+class _SolutionMethodSchema(BaseModel):
+    name: str = Field(..., min_length=1)
+    when_to_use: str = Field(..., min_length=1)
+    steps: str = Field(..., min_length=1)
 
-    # ==================== 四、线性代数（5 类） ====================
-    KnowledgeMethodRule(
-        rule_id="la_determinant",
-        subject="线性代数",
-        title="行列式计算与代数余子式",
-        keywords=("行列式", "余子式", "范德蒙", "爪形", "三对角"),
-        associated_knowledge=("行列式初等变换性质", "按行/列展开定理", "范德蒙德行列式公式", "异乘变零性质"),
-        available_methods=(
-            SolutionMethod("化上三角 / 消零后按行展开法", "常规数值与含参行列式", "利用行倍加制造尽量多的 0 后降阶展开"),
-            SolutionMethod("加边法 / 行和相等提公因式法", "各行元素之和相等或箭形行列式", "把所有列加到第一列提出公因式后消元"),
-        ),
-        best_method_name="先看行和相等/特殊结构，常规题消零降阶",
-        best_method_reason="先观察结构（各行和相等、爪形、范德蒙）常可避免暴力展开带来的高阶计算错误。",
-        best_method_steps="① 检查行和/列和是否相等；② 用倍加变换消出某行/列仅剩 1~2 个非零元；③ 按该行展开时务必检查 (-1)^(i+j) 符号。",
-        error_diagnosis="求代数余子式线性组合时，直接把原行列式对应行替换为组合系数计算新行列式最快，切勿逐个硬算。",
-        tag_hints=("线性代数",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="la_matrix_rank_inv",
-        subject="线性代数",
-        title="矩阵求逆、伴随矩阵与秩的性质",
-        keywords=("矩阵", "伴随矩阵", "逆矩阵", "秩", "初等变换", "可逆"),
-        associated_knowledge=("AA* = |A|E 恒等式", "初等行变换 [A|E] → [E|A⁻¹]", "秩不等式 r(AB) ≤ min(r(A), r(B))"),
-        available_methods=(
-            SolutionMethod("初等行变换法 [A|E] → [E|A⁻¹]", "3 阶及以上具体数值矩阵求逆", "同步做行变换直接得逆矩阵"),
-            SolutionMethod("矩阵恒等式 AA*=|A|E 化简法", "含伴随矩阵 A* 的抽象计算题", "用 A*=|A|A⁻¹ 消除 A* 后再化简"),
-        ),
-        best_method_name="数值求逆用初等行变换，抽象伴随题先代换 A*=|A|A⁻¹",
-        best_method_reason="2 阶矩阵主对调副变号除行列式秒算；3 阶以上行变换比求 9 个代数余子式快 3 倍且不易错号。",
-        best_method_steps="① 抽象题先判 |A|≠0 后把 A* 换为 |A|A⁻¹；② 牢记 |kA|=kⁿ|A|（不是 k|A|！）；③ 行变换求逆切勿混用列变换。",
-        error_diagnosis="高频丢分点：n 阶矩阵提公因子出行列式必须带 n 次方，即 |kA|=kⁿ|A|；且 (AB)⁻¹=B⁻¹A⁻¹ 注意左右反序。",
-        tag_hints=("线性代数",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="la_linear_system",
-        subject="线性代数",
-        title="线性方程组解的判定与通解结构",
-        keywords=("方程组", "基础解系", "齐次", "非齐次", "通解", "自由未知量", "增广矩阵"),
-        associated_knowledge=("有解判定 r(A)=r(A|b)", "基础解系含 n-r(A) 个线性无关解", "非齐次通解 = 特解 + 导出组通解"),
-        available_methods=(
-            SolutionMethod("增广矩阵化行最简形法", "具体线性方程组求解", "仅做初等行变换化为行最简形，自由未知量取单位向量得基础解系"),
-            SolutionMethod("解的性质线性组合法", "已知几个特解求抽象通解", "两非齐次解之差为齐次解，检查系数和为 1"),
-        ),
-        best_method_name="仅用初等行变换化行最简形 + 自由变量赋单位阵",
-        best_method_reason="化到行最简形后主变量直接用自由变量显式表达，既能判定有解无解，又能直接写出规范基础解系。",
-        best_method_steps="① 写出增广矩阵并只做行变换；② 比较 r(A) 与 r(A|b) 讨论含参情形；③ 自由未知量依次赋 (1,0,...), (0,1,...) 写出通解。",
-        error_diagnosis="解线性方程组严禁对增广矩阵做列变换（列变换会打乱未知量顺序并污染常数列）！",
-        tag_hints=("线性代数",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="la_eigen_diag",
-        subject="线性代数",
-        title="特征值、特征向量与相似对角化",
-        keywords=("特征值", "特征向量", "相似", "对角化", "正交矩阵", "实对称"),
-        associated_knowledge=("特征方程 |λE-A|=0", "迹 tr(A)=Σλᵢ、行列式 |A|=Πλᵢ", "实对称矩阵必可正交相似对角化且不同特征值特征向量正交"),
-        available_methods=(
-            SolutionMethod("特征多项式求根 + 齐次方程求向量", "具体矩阵相似对角化", "求特征值 → 解 (λE-A)x=0 → 若重根需施密特正交化并单位化"),
-            SolutionMethod("迹与行列式联立速算（选择题/抽象题）", "已知部分特征值求剩余特征值或参数", "利用 Σλ=tr(A) 与 Πλ=|A| 秒解未知特征值"),
-        ),
-        best_method_name="抽象/填空先用迹与行列式，实对称对角化记「重根正交化+全员单位化」",
-        best_method_reason="Σλ=tr(A) 和 Πλ=|A| 既能秒杀参数题，又能作为大题验算特征值是否算对的黄金自检工具。",
-        best_method_steps="① 算 |λE-A|=0 求特征值并用迹验算；② 对每个特征值求基础解系；③ 若要求正交矩阵 Q，重特征值内部施密特正交化后全部单位化。",
-        error_diagnosis="普通矩阵可对角化的充要条件是每个 k 重特征值恰有 k 个线性无关特征向量；正交对角化切勿忘记最后单位化！",
-        tag_hints=("线性代数",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="la_quadratic_form",
-        subject="线性代数",
-        title="二次型化标准形与正定性判定",
-        keywords=("二次型", "标准形", "正定", "惯性指数", "配方法", "顺序主子式"),
-        associated_knowledge=("对称矩阵表示 f=xᵀAx（交叉项系数除以 2）", "正交变换法 vs 配方法", "正定充要条件（全特征值>0 / 顺序主子式全>0）"),
-        available_methods=(
-            SolutionMethod("正交变换法（求特征值）", "要求用正交变换化标准形", "写出实对称阵 A，特征值即为标准形系数"),
-            SolutionMethod("拉格朗日配方法", "仅求规范形、惯性指数或可逆线性变换", "按变量逐个配完全平方，远快于求特征值"),
-            SolutionMethod("各阶顺序主子式判正定法", "具体对称阵判定正定参数范围", "令 Δ₁>0, Δ₂>0, ..., Δₙ>0 解不等式组"),
-        ),
-        best_method_name="不要求正交变换时优先配方法，判正定用顺序主子式",
-        best_method_reason="配方法可绕开高次特征方程求根，几行写出正负惯性指数；顺序主子式判正定计算量远低于求全部特征值。",
-        best_method_steps="① 写矩阵 A 时交叉项 xᵢxⱼ 系数务必除以 2 放到对称位置；② 按题意选正交变换或配方法；③ 判正定检查所有顺序主子式均严格大于 0。",
-        error_diagnosis="写二次型矩阵最常见疏漏：忘记将交叉项系数除以 2 导致矩阵不对称或结果翻倍！",
-        tag_hints=("线性代数",),
-    ),
 
-    # ==================== 五、概率论与数理统计（4 类） ====================
-    KnowledgeMethodRule(
-        rule_id="prob_bayes",
-        subject="概率论与数理统计",
-        title="条件概率、全概率公式与贝叶斯公式",
-        keywords=("条件概率", "全概率", "贝叶斯", "独立", "抽签", "次品", "后验"),
-        associated_knowledge=("乘法公式 P(AB)=P(A)P(B|A)", "全概率公式（由因推果）", "贝叶斯公式（由果溯因）"),
-        available_methods=(
-            SolutionMethod("树状分支图 + 全概率/贝叶斯公式", "多阶段抽样、多工厂次品率、检测阳性率问题", "画两层概率树，分支乘积相加得全概率，目标分支除以总和得贝叶斯概率"),
-            SolutionMethod("事件独立性与德摩根律化简", "抽象事件概率运算", "利用 P(A∪B)=P(A)+P(B)-P(AB) 与独立性 P(AB)=P(A)P(B)"),
-        ),
-        best_method_name="画两层概率树 + 贝叶斯分式一步写出",
-        best_method_reason="画树状图能一眼分清「已知原因求结果（全概率）」还是「已知结果反推原因（贝叶斯）」，分子分母永不写反。",
-        best_method_steps="① 找出完备事件组 B₁,B₂,...（原因）；② 标出先验 P(Bᵢ) 与条件概率 P(A|Bᵢ)；③ 分子写目标分支乘积，分母写所有分支乘积之和。",
-        error_diagnosis="切忌混淆 P(A|B) 与 P(B|A)，且「互斥」与「相互独立」是完全不同的概念。",
-        tag_hints=("概率论与数理统计",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="prob_normal_dist",
-        subject="概率论与数理统计",
-        title="常见概率分布与正态分布标准化",
-        keywords=("正态分布", "泊松", "二项分布", "指数分布", "均匀分布", "密度函数", "分布函数"),
-        associated_knowledge=("密度函数归一性 ∫f(x)dx=1", "正态分布标准化 Z=(X-μ)/σ ~ N(0,1)", "指数分布无记忆性"),
-        available_methods=(
-            SolutionMethod("正态标准化查 Φ(x) 法", "X ~ N(μ, σ²) 求区间概率", "转化为 Φ((b-μ)/σ) - Φ((a-μ)/σ)，利用 Φ(-x)=1-Φ(x)"),
-            SolutionMethod("分布函数法（F_Y(y)=P(g(X)≤y)）", "求随机变量函数 Y=g(X) 的概率密度", "先求分布函数 F_Y(y) 再对 y 求导得 f_Y(y)"),
-        ),
-        best_method_name="正态一律标准化转 Φ，变量函数密度优先用分布函数法",
-        best_method_reason="分布函数法适用于一切单调与非单调函数（如 Y=X²），比死记反函数公式安全得多。",
-        best_method_steps="① 遇到 N(μ, σ²) 先看清第二个参数是方差 σ² 还是标准差 σ；② 求密度函数别忘写分段取值范围（其余为 0）。",
-        error_diagnosis="正态分布 N(μ, σ²) 最高频错因：标准化时分母错除以 σ² 而不是标准差 σ！",
-        tag_hints=("概率论与数理统计",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="prob_expect_var",
-        subject="概率论与数理统计",
-        title="数字特征（数学期望、方差、协方差与相关系数）",
-        keywords=("期望", "方差", "协方差", "相关系数", "e(x)", "d(x)", "cov"),
-        associated_knowledge=("D(X)=E(X²)-[E(X)]²", "线性运算 E(aX+b)=aE(X)+b、D(aX+b)=a²D(X)", "Cov(X,Y)=E(XY)-E(X)E(Y)"),
-        available_methods=(
-            SolutionMethod("分解期望法 + 常用分布数字特征速代", "随机变量和/差的期望方差", "直接代入二项/泊松/正态/指数的 E 与 D 公式，用 D(X±Y)=D(X)+D(Y)±2Cov(X,Y)"),
-            SolutionMethod("定义积分/级数求和法", "自定义密度函数或分布律", "利用 E(g(X))=∫g(x)f(x)dx 计算 E(X) 与 E(X²)"),
-        ),
-        best_method_name="套用 D(X)=E(X²)-[E(X)]² 与线性性质展开",
-        best_method_reason="用 E(X²)-[E(X)]² 算方差比按定义算 ∫(x-μ)²f(x)dx 省去大量展开计算。",
-        best_method_steps="① 先判断 X 与 Y 是否独立（独立则 Cov=0）；② 拆方差注意平方系数 a² 与交叉项 ±2abCov(X,Y)；③ 独立必不相关，不相关未必独立（二维正态除外）。",
-        error_diagnosis="D(aX+b)=a²D(X)（常数 b 消失、系数 a 要平方！）；D(X-Y) 中间是加号 +D(Y)（独立时），不是减号！",
-        tag_hints=("概率论与数理统计",),
-    ),
-    KnowledgeMethodRule(
-        rule_id="prob_mle_stat",
-        subject="概率论与数理统计",
-        title="参数估计（矩估计、极大似然估计与区间估计）",
-        keywords=("极大似然", "矩估计", "无偏", "置信区间", "抽样分布", "t分布", "卡方"),
-        associated_knowledge=("极大似然四步法（似然→取对数→求导→解方程）", "无偏性检验 E(θ̂)=θ", "枢轴量构造置信区间"),
-        available_methods=(
-            SolutionMethod("对数似然求导法（MLE 标准流程）", "连续或离散总体未知参数点估计", "写 L(θ)=∏f(xᵢ;θ) → 取 ln L → 对 θ 求导令 0"),
-            SolutionMethod("边界极值法（均匀分布 U(0,θ)）", "参数出现在取值区间端点上", "导数法失效，直接取 max(Xᵢ) 或 min(Xᵢ)"),
-        ),
-        best_method_name="常规参数用对数似然求导，区间边界参数直接取样本最值",
-        best_method_reason="区分「可导内部极值」与「示性函数边界极值」即可拿下全部极大似然大题。",
-        best_method_steps="① 写清似然函数连乘式；② 取自然对数化乘为加；③ 对未知参数求导解驻点（若参数决定定义域边界则用顺序统计量）。",
-        error_diagnosis="均匀分布 U(0,θ) 等参数在区间端点的题不可直接求导，极大似然估计为 max(X₁,...,Xₙ)。",
-        tag_hints=("概率论与数理统计",),
-    ),
+class _KnowledgeRuleSchema(BaseModel):
+    rule_id: str = Field(..., min_length=1)
+    subject: str = Field(..., min_length=1)
+    title: str = Field(..., min_length=1)
+    keywords: list[str] = Field(..., min_length=1)
+    strong_patterns: list[str] = Field(default_factory=list)
+    associated_knowledge: list[str] = Field(default_factory=list)
+    available_methods: list[_SolutionMethodSchema] = Field(default_factory=list)
+    best_method_name: str = ""
+    best_method_reason: str = ""
+    best_method_steps: str = ""
+    error_diagnosis: str = ""
+    tag_hints: list[str] = Field(default_factory=list)
 
-    # ==================== 六、英语（4 类） ====================
-    KnowledgeMethodRule(
-        rule_id="eng_relative_clause",
-        subject="英语",
-        title="定语从句与关系代词/副词辨析（which / that / where）",
-        keywords=("which", "that", "where", "whose", "定语从句", "非限制性", "关系代词"),
-        associated_knowledge=("逗号后非限制性定语从句禁用 that", "从句缺主/宾语用关系代词，不缺成分用关系副词 where/when/why", "which 可指代前面整个主句"),
-        available_methods=(
-            SolutionMethod("两步结构拆解法（先看逗号，再查缺成分）", "语法单选与完形填词", "第一步：有逗号直接排除 that；第二步：还原先行词进从句看是否缺主/宾语"),
-        ),
-        best_method_name="两步结构拆解法（逗号排 that + 还原查成分）",
-        best_method_reason="无需靠语感瞎猜，两步语法结构检查准确率接近 100%。",
-        best_method_steps="① 观察空格前是否有逗号（有逗号排除 that）；② 看从句谓语是否缺主语或宾语：缺则选 which/who，完整则选 where/when/in which。",
-        error_diagnosis="最容易在逗号后面误选 that，或看到地点名词就直接选 where（若从句缺主/宾语仍须用 which/that）。",
-        tag_hints=("完形填空", "逻辑衔接"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="eng_non_finite",
-        subject="英语",
-        title="非谓语动词辨析（doing / done / to do）",
-        keywords=("enabling", "enabled", "enable", "to do", "非谓语", "分词", "不定式", "动名词"),
-        associated_knowledge=("一句一谓语原则（无连词时其余动词必为非谓语）", "主动用 doing、被动用 done、目的/将来用 to do"),
-        available_methods=(
-            SolutionMethod("找主句谓语 + 判逻辑主语主被动法", "动词变形选择题", "先确认句中已有谓语动词，再看空格动词与逻辑主语是主动还是被动关系"),
-        ),
-        best_method_name="主谓定位 + 主被动与时间关系判断法",
-        best_method_reason="先分清考谓语还是非谓语，再看主动(V-ing)/被动(V-ed)/目的(to V)，清晰无歧义。",
-        best_method_steps="① 划出句子主干谓语动词和连词；② 无连词且已有谓语 → 判为非谓语；③ 与逻辑主语主动进行用 doing，被动完成用 done，表目的用 to do。",
-        error_diagnosis="常见陷阱：未先识别句中是否已有主句谓语动词，把非谓语误选成谓语时态。",
-        tag_hints=("完形填空", "固定搭配"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="eng_subjunctive_inversion",
-        subject="英语",
-        title="虚拟语气与倒装/强调句型",
-        keywords=("虚拟语气", "倒装", "had", "were", "should", "not only", "only", "seldom", "never"),
-        associated_knowledge=("与现在/过去/将来事实相反的虚拟条件句", "否定副词置于句首触发部分倒装", "It is ... that 强调句还原检验"),
-        available_methods=(
-            SolutionMethod("时间轴对应 + 省略 if 倒装还原法", "虚拟与倒装语法题", "把 Had/Were/Should 放回 if 后还原语序，核对主从句时间轴"),
-        ),
-        best_method_name="还原正常语序 + 时间轴对照法",
-        best_method_reason="倒装和强调句一旦还原成正常陈述句，缺失成分和时态错误立刻暴露。",
-        best_method_steps="① 检查句首是否出现 Never/Seldom/Not only/Only+状语（需部分倒装）；② 虚拟句核对与过去(had done / would have done)还是现在相反。",
-        error_diagnosis="Only 修饰主语位于句首时不倒装，只有「Only + 状语」位于句首才触发主句部分倒装。",
-        tag_hints=("完形填空", "逻辑衔接"),
-    ),
-    KnowledgeMethodRule(
-        rule_id="eng_reading",
-        subject="英语",
-        title="英语阅读理解（推理判断 / 主旨大意 / 词义猜测）",
-        keywords=("阅读", "infer", "imply", "attitude", "passage", "author", "main idea", "推理", "词义"),
-        associated_knowledge=("题文同序定位原则", "同义改写是正确选项核心特征", "警惕绝对词（must/only/never）与过度推断"),
-        available_methods=(
-            SolutionMethod("题干关键词回文定位 + 选项排错法", "细节题与推理判断题", "用人名/大写/数字/核心名词回文锁定 1-2 句，逐项排除偷换概念与无中生有"),
-            SolutionMethod("首尾段 + 转折词（but/however）抓主旨", "主旨大意与作者态度题", "重点读首段末句与转折之后的高权重信息句"),
-        ),
-        best_method_name="题干定位回文 + 同义替换匹配 + 绝对词排错",
-        best_method_reason="避免凭常识脑补，严格忠于原文定位句的同义改写是阅读高分铁律。",
-        best_method_steps="① 划出题干定位词回原文找出处；② 重点看定位句前后转折词（however/yet）；③ 优选含义克制、同义转述原文的选项。",
-        error_diagnosis="推理题（infer/imply）最忌过度引申，正确答案通常只是原文意思的微步同义改写。",
-        tag_hints=("阅读理解", "推理判断题", "词义猜测题"),
-    ),
-]
 
-# 聚合 8 大学科共 113 类离线结构化知识规则库（基础 39 类 + 扩展 74 类）
-OFFLINE_KNOWLEDGE_RULES: list[KnowledgeMethodRule] = [
-    *_BASE_OFFLINE_KNOWLEDGE_RULES,
-    *EXTRA_OFFLINE_KNOWLEDGE_RULES,
-]
+class _KnowledgeRulesAssetSchema(BaseModel):
+    schema_version: str = Field(default="1.0", min_length=1)
+    rules: list[_KnowledgeRuleSchema] = Field(..., min_length=1)
+
+
+def load_knowledge_rules(path: Path | None = None) -> tuple[KnowledgeMethodRule, ...]:
+    """从外置 JSON 资产加载并严格校验知识规则集（校验必填字段、正则合法性与 rule_id 唯一性）。"""
+    target = path or DEFAULT_RULES_JSON_PATH
+    if not target.is_file():
+        raise ValueError(f"知识规则资产文件不存在: {target}")
+
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        parsed = _KnowledgeRulesAssetSchema.model_validate(raw)
+    except (json.JSONDecodeError, ValidationError) as exc:
+        raise ValueError(f"知识规则 JSON 资产校验失败 ({target.name}): {exc}") from exc
+
+    seen_ids: set[str] = set()
+    loaded: list[KnowledgeMethodRule] = []
+    for item in parsed.rules:
+        if item.rule_id in seen_ids:
+            raise ValueError(f"知识规则资产存在重复的 rule_id: {item.rule_id}")
+        seen_ids.add(item.rule_id)
+        for pat in item.strong_patterns:
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                raise ValueError(f"规则 {item.rule_id} 包含无效正则表达式 {pat!r}: {exc}") from exc
+        loaded.append(
+            KnowledgeMethodRule(
+                rule_id=item.rule_id,
+                subject=item.subject,
+                title=item.title,
+                keywords=tuple(item.keywords),
+                strong_patterns=tuple(item.strong_patterns),
+                associated_knowledge=tuple(item.associated_knowledge),
+                available_methods=tuple(
+                    SolutionMethod(name=m.name, when_to_use=m.when_to_use, steps=m.steps)
+                    for m in item.available_methods
+                ),
+                best_method_name=item.best_method_name,
+                best_method_reason=item.best_method_reason,
+                best_method_steps=item.best_method_steps,
+                error_diagnosis=item.error_diagnosis,
+                tag_hints=tuple(item.tag_hints),
+            )
+        )
+    return tuple(loaded)
+
+
+# 模块加载时从外置 JSON 资产初始化 8 学科 113 类知识规则（保持原 list 导出兼容全部调用方）
+OFFLINE_KNOWLEDGE_RULES: list[KnowledgeMethodRule] = list(load_knowledge_rules())
+_RELOAD_HOOKS: list[Callable[[], None]] = []
+
+
+def register_rules_reload_hook(hook: Callable[[], None]) -> None:
+    """注册规则热重载失效回调（供向量检索索引、扩展规则与意图缓存同步失效）。"""
+    if hook not in _RELOAD_HOOKS:
+        _RELOAD_HOOKS.append(hook)
+
+
+def reload_knowledge_rules(path: Path | None = None) -> tuple[KnowledgeMethodRule, ...]:
+    """热重载外置 JSON 知识规则资产并联动清理全部下游缓存与向量索引。"""
+    fresh = load_knowledge_rules(path)
+    OFFLINE_KNOWLEDGE_RULES[:] = list(fresh)
+    get_covered_subjects.cache_clear()
+    for hook in list(_RELOAD_HOOKS):
+        try:
+            hook()
+        except Exception:
+            pass
+    return fresh
 
 
 SUBJECT_CANONICAL_MAP: dict[str, str] = {
@@ -707,6 +154,7 @@ def get_subject_aliases(subject: str | None) -> tuple[str, ...]:
     return tuple(aliases)
 
 
+@lru_cache(maxsize=1)
 def get_covered_subjects() -> frozenset[str]:
     """返回离线知识规则库当前已覆盖的标准学科集合。"""
     return frozenset(r.subject for r in OFFLINE_KNOWLEDGE_RULES)

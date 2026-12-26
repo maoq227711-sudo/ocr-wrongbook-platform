@@ -12,8 +12,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+# 创建非 root 运行用户，降低容器逃逸与提权风险
+RUN groupadd --system --gid 10001 appgroup \
+    && useradd --system --uid 10001 --gid appgroup --home /app --shell /usr/sbin/nologin appuser
+
+COPY --chown=appuser:appgroup . .
+RUN mkdir -p /app/data /app/storage && chown -R appuser:appgroup /app
+
+ENV LOCAL_STORAGE_DIR=/app/storage
+
+USER appuser
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "alembic upgrade head && ([ \"$AUTO_SEED_DEMO\" = \"true\" ] && python scripts/seed.py || true) && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)" || exit 1
+
+CMD ["sh", "-c", "alembic upgrade head && ([ \"$AUTO_SEED_DEMO\" = \"true\" ] && python scripts/seed.py || true) && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-2} --proxy-headers --forwarded-allow-ips=\"${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}\""]

@@ -24,6 +24,7 @@ os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DB_PATH.as_posix()}"
 os.environ["LOCAL_STORAGE_DIR"] = str(_TEST_STORAGE_DIR)
 os.environ["JWT_SECRET_KEY"] = "pytest-isolated-secret-key-for-testing-2026"
 
+from app.core.auth_state import reset_auth_security_state  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
 from app.core.rate_limit import rate_limiter  # noqa: E402
 from app.infra.database import Base, engine  # noqa: E402
@@ -45,10 +46,12 @@ def setup_test_database() -> Generator[None, None, None]:
 
 @pytest.fixture(autouse=True)
 def reset_rate_limiter() -> Generator[None, None, None]:
-    """每个测试用例前后清空全局滑动窗口限流桶，避免累计注册撞破 30/60s 阈值。"""
+    """每个测试用例前后清空限流桶与认证防爆破/黑名单状态，避免测试间互相污染。"""
     rate_limiter.reset()
+    reset_auth_security_state()
     yield
     rate_limiter.reset()
+    reset_auth_security_state()
 
 
 @pytest.fixture(scope="session")

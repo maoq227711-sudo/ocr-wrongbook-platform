@@ -1,22 +1,57 @@
 """系统可观测性与高并发监控路由（/api/v1/metrics/system）。"""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import PlainTextResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.observability import metrics_collector
-from app.core.rate_limit import rate_limiter
-from app.core.response import ok
-from app.core.security import get_current_user
+from app.core.observability import PROMETHEUS_CONTENT_TYPE, metrics_collector
+from app.core.rate_limit import _is_trusted_proxy, _parse_trusted_networks, extract_client_ip, rate_limiter
+from app.core.response import BusinessException, ERR_FORBIDDEN, ok
+from app.core.security import bearer_scheme, decode_access_token, get_current_user
 from app.core.tenant import get_tenant_quota_snapshot
 from app.infra.cache import get_cache
 from app.infra.database import get_db
 from app.models.ocr_task import OcrTask
 from app.models.user import User
-from app.services.vector_index import local_vector_index
+from app.services.langchain_agent import agent_memory_store
+from app.services.vector_index import get_retriever
 
 router = APIRouter(prefix="/metrics", tags=["可观测监控"])
+
+
+def assert_prometheus_scrape_allowed(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = None,
+) -> None:
+    """限制 Prometheus 指标端点仅允许受信任内网/本机抓取或管理员凭 Bearer Token 访问。"""
+    client_ip = extract_client_ip(request)
+    if client_ip in {"testclient", "127.0.0.1", "::1", "localhost"}:
+        return
+    networks = _parse_trusted_networks(get_settings().TRUSTED_PROXY_IPS)
+    if _is_trusted_proxy(client_ip, networks):
+        return
+    if credentials and credentials.credentials:
+        claims = decode_access_token(credentials.credentials)
+        if claims.get("role") == "admin":
+            return
+    raise BusinessException("Prometheus 监控端点仅限内网抓取或管理员访问", code=ERR_FORBIDDEN, http_status=403)
+
+
+@router.get("/prometheus", summary="导出标准 Prometheus Text 0.0.4 格式监控指标")
+def get_prometheus_metrics(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> PlainTextResponse:
+    """供内网 Prometheus Server / Grafana 直接抓取或管理员访问的标准文本指标端点。"""
+    assert_prometheus_scrape_allowed(request, credentials)
+    text_body = metrics_collector.render_prometheus(
+        cache_stats=get_cache().stats(),
+        rate_limit_blocked=rate_limiter.blocked_total,
+    )
+    return PlainTextResponse(content=text_body, media_type=PROMETHEUS_CONTENT_TYPE)
 
 
 @router.get("/system", summary="获取实时系统性能、缓存命中率、多租户配额、向量索引与全链路追踪快照")
@@ -29,7 +64,7 @@ def get_system_metrics(
     snap = metrics_collector.snapshot()
     cache_stats = get_cache().stats()
     tenant_stats = get_tenant_quota_snapshot(db, current_user)
-    vector_stats = local_vector_index.stats()
+    vector_stats = get_retriever().stats()
 
     # 统计数据库内各状态 OCR 任务数量（队列积压与成功率监控）
     rows = db.execute(select(OcrTask.status, func.count(OcrTask.id)).group_by(OcrTask.status)).all()
@@ -50,6 +85,7 @@ def get_system_metrics(
                 "cache_backend": settings.CACHE_BACKEND,
                 "queue_backend": settings.QUEUE_BACKEND,
                 "storage_backend": settings.STORAGE_BACKEND,
+                "agent_memory_backend": agent_memory_store.backend_name,
                 "max_queue_depth": settings.OCR_MAX_QUEUE_DEPTH,
             },
             "http": snap,
@@ -58,6 +94,7 @@ def get_system_metrics(
             "vector_index": vector_stats,
             "rate_limit": {
                 "enabled": settings.RATE_LIMIT_ENABLED,
+                "backend": rate_limiter.backend_name,
                 "blocked_total": rate_limiter.blocked_total,
             },
             "ocr_queue": {

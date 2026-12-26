@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.core.rate_limit import enforce_rate_limit
 from app.core.response import BusinessException, ERR_CONFLICT, ERR_NOT_FOUND, ERR_VALIDATION, ok
 from app.core.security import assert_owner_or_admin, get_current_user, sign_file_url
+from app.core.tenant import get_user_tenant_id
 from app.infra.database import get_db
 from app.infra.storage import StorageBackend, get_storage
 from app.infra.task_queue import get_task_queue
@@ -22,11 +23,19 @@ from app.services.question_segmenter import auto_segment_questions
 router = APIRouter(prefix="/ocr", tags=["轻量OCR识别"])
 
 
-def _serialize_task(task: OcrTask) -> dict:
-    """序列化 OCR 任务并为裁剪图/预处理图附加短时效签名。"""
+def _resolve_owner_tenant_id(db: Session, owner_user_id: int, current_user: User) -> str:
+    """解析资源归属租户：本人操作零额外查询，管理员跨用户操作按归属用户读取租户。"""
+    if owner_user_id == current_user.id:
+        return get_user_tenant_id(current_user)
+    owner = db.get(User, owner_user_id)
+    return get_user_tenant_id(owner) if owner is not None else get_user_tenant_id(current_user)
+
+
+def _serialize_task(task: OcrTask, tenant_id: str | None = None) -> dict:
+    """序列化 OCR 任务并为裁剪图/预处理图附加短时效租户绑定签名。"""
     data = OcrTaskOut.model_validate(task).model_dump(mode="json")
-    data["cropped_img_url"] = sign_file_url(data.get("cropped_img_url"))
-    data["preprocessed_img_url"] = sign_file_url(data.get("preprocessed_img_url"))
+    data["cropped_img_url"] = sign_file_url(data.get("cropped_img_url"), tenant_id=tenant_id, user_id=task.user_id)
+    data["preprocessed_img_url"] = sign_file_url(data.get("preprocessed_img_url"), tenant_id=tenant_id, user_id=task.user_id)
     return data
 
 
@@ -128,11 +137,12 @@ def submit_ocr_tasks(
         if auto_split_applied
         else f"已提交 {len(created_tasks)} 个异步识别任务"
     )
+    owner_tid = _resolve_owner_tenant_id(db, paper.user_id, current_user)
     return ok(
         {
             "task_ids": [t.id for t in created_tasks],
             "auto_split_applied": auto_split_applied,
-            "tasks": [_serialize_task(t) for t in created_tasks],
+            "tasks": [_serialize_task(t, tenant_id=owner_tid) for t in created_tasks],
         },
         message=msg,
     )
@@ -154,7 +164,13 @@ def get_ocr_tasks_batch(
     for task in tasks:
         assert_owner_or_admin(task.user_id, current_user)
 
-    task_map = {t.id: _serialize_task(t) for t in tasks}
+    owner_ids = {t.user_id for t in tasks if t.user_id != current_user.id}
+    tid_map: dict[int, str] = {current_user.id: get_user_tenant_id(current_user)}
+    if owner_ids:
+        for u in db.scalars(select(User).where(User.id.in_(list(owner_ids)))).all():
+            tid_map[u.id] = get_user_tenant_id(u)
+
+    task_map = {t.id: _serialize_task(t, tenant_id=tid_map.get(t.user_id, get_user_tenant_id(current_user))) for t in tasks}
     ordered = [task_map[tid] for tid in task_ids if tid in task_map]
     return ok({"tasks": ordered})
 
@@ -170,7 +186,7 @@ def get_ocr_task(
     if task is None:
         raise BusinessException("OCR 任务不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_owner_or_admin(task.user_id, current_user)
-    return ok(_serialize_task(task))
+    return ok(_serialize_task(task, tenant_id=_resolve_owner_tenant_id(db, task.user_id, current_user)))
 
 
 @router.post("/tasks/{task_id}/retry", summary="重新触发 OCR 异步识别任务（防并发重入）")
@@ -195,7 +211,7 @@ def retry_ocr_task(
     db.refresh(task)
 
     get_task_queue().enqueue_ocr_task(task.id)
-    return ok(_serialize_task(task), message="任务已重新提交")
+    return ok(_serialize_task(task, tenant_id=_resolve_owner_tenant_id(db, task.user_id, current_user)), message="任务已重新提交")
 
 
 @router.post("/tasks/{task_id}/split", summary="将含多道题的大选框任务自动按题拆分为多道独立任务")
@@ -265,10 +281,11 @@ def split_ocr_task_into_questions(
     for nt in new_tasks:
         queue.enqueue_ocr_task(nt.id)
 
+    owner_tid = _resolve_owner_tenant_id(db, task.user_id, current_user)
     return ok(
         {
             "task_ids": [t.id for t in new_tasks],
-            "tasks": [_serialize_task(t) for t in new_tasks],
+            "tasks": [_serialize_task(t, tenant_id=owner_tid) for t in new_tasks],
         },
         message=f"已成功拆分为 {len(new_tasks)} 道独立单题，正在后台裁剪与识别",
     )

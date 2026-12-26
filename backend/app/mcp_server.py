@@ -43,7 +43,7 @@ from app.services.knowledge_rules import (  # noqa: E402
     normalize_subject_name,
 )
 from app.services.review_service import EBBINGHAUS_STAGES_DAYS  # noqa: E402
-from app.services.vector_index import local_vector_index  # noqa: E402
+from app.services.vector_index import get_retriever  # noqa: E402
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
@@ -76,14 +76,15 @@ def execute_mcp_search_questions(
     safe_k = max(1, min(int(top_k), 10))
     subj = subject.strip() or None
 
-    q_hits, q_ms = local_vector_index.search_user_questions(
+    retriever = get_retriever()
+    q_hits, q_ms = retriever.search_user_questions(
         db=db,
         user_id=user.id,
         query=clean_q,
         subject=subj,
         top_k=safe_k,
     )
-    if local_vector_index.is_pure_browse_query(clean_q, subject=subj):
+    if retriever.is_pure_browse_query(clean_q, subject=subj):
         kb_hits, kb_ms = [], 0.0
     else:
         kb_subj = subj
@@ -95,7 +96,7 @@ def execute_mcp_search_questions(
             }
             if len(hit_subjects) == 1:
                 kb_subj = next(iter(hit_subjects))
-        kb_hits, kb_ms = local_vector_index.search_knowledge_rules(
+        kb_hits, kb_ms = retriever.search_knowledge_rules(
             query=clean_q, subject=kb_subj, top_k=min(safe_k, 5)
         )
     return {
@@ -144,6 +145,8 @@ def execute_mcp_recall_due_reviews(
             ).all()
         )
 
+    tid = get_user_tenant_id(user)
+
     def _pack(q: WrongQuestion, is_due: bool) -> dict[str, Any]:
         return {
             "question_id": q.id,
@@ -152,7 +155,7 @@ def execute_mcp_recall_due_reviews(
             "stem_text": q.stem_text,
             "answer_text": q.answer_text,
             "error_reason": q.error_reason,
-            "source_img_url": sign_file_url(q.source_img_url),
+            "source_img_url": sign_file_url(q.source_img_url, tenant_id=tid, user_id=q.user_id),
             "has_image": bool(q.source_img_url),
             "wrong_count": q.wrong_count,
             "mastery_level": q.mastery_level,
@@ -194,8 +197,9 @@ def execute_mcp_diagnose_question(
         available_tags=tag_dicts,
         mode="offline",
     )
-    kb_hits, kb_ms = local_vector_index.search_knowledge_rules(query=clean_stem, subject=clean_subj, top_k=3)
-    hist_hits, hist_ms = local_vector_index.search_user_questions(
+    retriever = get_retriever()
+    kb_hits, kb_ms = retriever.search_knowledge_rules(query=clean_stem, subject=clean_subj, top_k=3)
+    hist_hits, hist_ms = retriever.search_user_questions(
         db=db,
         user_id=user.id,
         query=clean_stem,
@@ -278,7 +282,7 @@ def build_system_status_resource() -> dict[str, Any]:
         "app_mode": settings.APP_MODE,
         "cache_backend": settings.CACHE_BACKEND,
         "queue_backend": settings.QUEUE_BACKEND,
-        "vector_index": local_vector_index.stats(),
+        "vector_index": get_retriever().stats(),
     }
 
 

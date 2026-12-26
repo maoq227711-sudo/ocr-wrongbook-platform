@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from PIL import Image
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import get_settings
 from app.core.rate_limit import enforce_rate_limit
@@ -35,16 +35,17 @@ from app.schemas.question_business import (
 from app.services.ai_helper import stream_ai_followup_chat, suggest_question_diagnosis
 from app.services.dedup_service import find_similar_questions, normalize_stem
 from app.services.langchain_agent import agent_memory_store
-from app.services.vector_index import local_vector_index
+from app.services.vector_index import get_retriever
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/questions", tags=["错题本管理"])
 
 
-def _serialize_question(question: WrongQuestion, mask_private_note: bool = False) -> dict:
-    """序列化错题实体，对图片 URL 附加短时效签名，并在教师跨用户只读查看时脱敏个人笔记。"""
+def _serialize_question(question: WrongQuestion, mask_private_note: bool = False, tenant_id: str | None = None) -> dict:
+    """序列化错题实体，对图片 URL 附加短时效租户绑定签名，并在教师跨用户只读查看时脱敏个人笔记。"""
     data = QuestionOut.model_validate(question).model_dump(mode="json")
-    data["source_img_url"] = sign_file_url(data.get("source_img_url"))
+    tid = tenant_id or getattr(getattr(question, "user", None), "tenant_id", None)
+    data["source_img_url"] = sign_file_url(data.get("source_img_url"), tenant_id=tid, user_id=question.user_id)
     if mask_private_note:
         data["note_text"] = ""
     return data
@@ -141,11 +142,12 @@ def ai_suggest(
     except RuntimeError as exc:
         raise BusinessException(str(exc), code=ERR_VALIDATION, http_status=400) from exc
 
-    # 附加轻量本地向量索引 RAG 召回参考源（知识规则 + 本人相似历史错题，亚毫秒级检索）
-    kb_hits, kb_ms = local_vector_index.search_knowledge_rules(
+    # 附加可插拔向量索引 RAG 召回参考源（知识规则 + 本人相似历史错题）
+    retriever = get_retriever()
+    kb_hits, kb_ms = retriever.search_knowledge_rules(
         query=payload.stem_text, subject=payload.subject.strip(), top_k=3
     )
-    hist_hits, hist_ms = local_vector_index.search_user_questions(
+    hist_hits, hist_ms = retriever.search_user_questions(
         db=db,
         user_id=current_user.id,
         query=payload.stem_text,
@@ -155,7 +157,7 @@ def ai_suggest(
         enable_intent_routing=False,
     )
     result["rag_references"] = {
-        "engine": "local_tfidf_l2_vector",
+        "engine": retriever.stats().get("engine", "local_tfidf_l2_vector"),
         "retrieval_ms": round(kb_ms + hist_ms, 3),
         "knowledge_hits": kb_hits,
         "history_hits": hist_hits,
@@ -171,9 +173,10 @@ def semantic_search_questions(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """在本地 L2 归一化向量索引中执行低延迟语义召回，严格按当前登录用户隔离错题检索范围。"""
-    kb_hits, kb_ms = local_vector_index.search_knowledge_rules(query=q, subject=subject, top_k=min(top_k, 5))
-    q_hits, q_ms = local_vector_index.search_user_questions(
+    """在可插拔向量检索器中执行低延迟语义召回，严格按当前登录用户隔离错题检索范围。"""
+    retriever = get_retriever()
+    kb_hits, kb_ms = retriever.search_knowledge_rules(query=q, subject=subject, top_k=min(top_k, 5))
+    q_hits, q_ms = retriever.search_user_questions(
         db=db,
         user_id=current_user.id,
         query=q,
@@ -312,7 +315,7 @@ def create_question(
         {
             "created": True,
             "duplicate_warning": len(similar) > 0,
-            "question": _serialize_question(question),
+            "question": _serialize_question(question, tenant_id=get_user_tenant_id(current_user)),
             "similar_questions": similar,
         },
         message="错题已成功归集入库",
@@ -388,14 +391,22 @@ def list_questions(
     total = int(db.scalar(count_stmt) or 0)
     rows = list(
         db.scalars(
-            stmt.order_by(order_col, WrongQuestion.id.desc())
+            stmt.options(joinedload(WrongQuestion.user))
+            .order_by(order_col, WrongQuestion.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
-        ).all()
+        ).unique().all()
     )
+    default_tid = get_user_tenant_id(current_user)
     return ok(
         {
-            "items": [_serialize_question(r) for r in rows],
+            "items": [
+                _serialize_question(
+                    r,
+                    tenant_id=get_user_tenant_id(r.user) if r.user is not None else default_tid,
+                )
+                for r in rows
+            ],
             "total": total,
             "page": page,
             "page_size": page_size,
@@ -416,7 +427,12 @@ def get_question(
     if current_user.role == "student":
         assert_owner_or_admin(question.user_id, current_user)
     mask_note = current_user.role == "teacher" and question.user_id != current_user.id
-    return ok(_serialize_question(question, mask_private_note=mask_note))
+    owner_tid = (
+        get_user_tenant_id(current_user)
+        if question.user_id == current_user.id
+        else get_user_tenant_id(question.user) if question.user is not None else get_user_tenant_id(current_user)
+    )
+    return ok(_serialize_question(question, mask_private_note=mask_note, tenant_id=owner_tid))
 
 
 @router.get("/{question_id}/similar", summary="基于 TF-IDF 向量相似度推荐同科目相似错题（举一反三）")
@@ -479,7 +495,12 @@ def update_question(
     db.commit()
     db.refresh(question)
     invalidate_user_analytics_cache(question.user_id)
-    return ok(_serialize_question(question), message="错题更新成功")
+    owner_tid = (
+        get_user_tenant_id(current_user)
+        if question.user_id == current_user.id
+        else get_user_tenant_id(question.user) if question.user is not None else get_user_tenant_id(current_user)
+    )
+    return ok(_serialize_question(question, tenant_id=owner_tid), message="错题更新成功")
 
 
 _ALLOWED_QUESTION_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -541,7 +562,12 @@ def upload_question_image(
     db.commit()
     db.refresh(question)
     invalidate_user_analytics_cache(question.user_id)
-    return ok(_serialize_question(question), message="错题原题图片已保存，AI 检索与复习将实时同步展示")
+    owner_tid = (
+        get_user_tenant_id(current_user)
+        if question.user_id == current_user.id
+        else get_user_tenant_id(question.user) if question.user is not None else get_user_tenant_id(current_user)
+    )
+    return ok(_serialize_question(question, tenant_id=owner_tid), message="错题原题图片已保存，AI 检索与复习将实时同步展示")
 
 
 @router.post("/{question_id}/increment-wrong", summary="合并相似错题：累加错次并重置复习计划")
@@ -573,7 +599,12 @@ def increment_wrong_count(
     db.commit()
     db.refresh(question)
     invalidate_user_analytics_cache(question.user_id)
-    return ok(_serialize_question(question), message="已累加历史错题频次")
+    owner_tid = (
+        get_user_tenant_id(current_user)
+        if question.user_id == current_user.id
+        else get_user_tenant_id(question.user) if question.user is not None else get_user_tenant_id(current_user)
+    )
+    return ok(_serialize_question(question, tenant_id=owner_tid), message="已累加历史错题频次")
 
 
 @router.delete("/{question_id}", summary="彻底删除错题（联动清理 DB、独占原图、Agent 记忆与缓存）")

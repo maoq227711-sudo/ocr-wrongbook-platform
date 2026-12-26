@@ -1,5 +1,6 @@
 """全局应用配置管理，支持本地轻量模式（local）与容器生产模式（docker）无缝切换。"""
 
+import hashlib
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -9,6 +10,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # 项目根目录与后端根目录（自动定位，避免因工作目录不同导致路径漂移）
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = BACKEND_DIR.parent
+
+_DEFAULT_WEAK_JWT_SECRETS = {
+    "",
+    "ocr-wrongbook-dev-secret-key-please-override-in-prod-2026",
+    "please-change-jwt-secret-in-prod-2026",
+    "please-change-file-sign-secret-in-prod-2026",
+    "changeme",
+    "secret",
+}
+_DEFAULT_WEAK_INVITE_CODES = {"", "TEACHER-2026", "123456", "admin"}
 
 
 class Settings(BaseSettings):
@@ -26,12 +37,16 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     DEBUG: bool = True
 
-    # JWT 与文件签名安全配置
+    # JWT 与文件签名安全配置（生产环境必须独立注入强密钥）
     JWT_SECRET_KEY: str = "ocr-wrongbook-dev-secret-key-please-override-in-prod-2026"
+    FILE_SIGN_SECRET_KEY: str = ""
     JWT_ALGORITHM: str = "HS256"
-    JWT_EXPIRE_MINUTES: int = 1440
-    FILE_URL_SIGN_EXPIRE_SECONDS: int = 7200
+    JWT_EXPIRE_MINUTES: int = 30
+    JWT_REFRESH_EXPIRE_DAYS: int = 7
+    FILE_URL_SIGN_EXPIRE_SECONDS: int = 1800
     TEACHER_INVITE_CODE: str = "TEACHER-2026"
+    LOGIN_MAX_ATTEMPTS: int = 5
+    LOGIN_LOCKOUT_SECONDS: int = 900
 
     # 数据库配置（默认指向根目录 data/app.db）
     DATABASE_URL: str = ""
@@ -55,6 +70,9 @@ class Settings(BaseSettings):
     CACHE_REDIS_URL: str = "redis://redis:6379/2"
     CACHE_MAX_ENTRIES: int = 2048
     RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_BACKEND: Literal["auto", "local", "redis"] = "auto"
+    RATE_LIMIT_MAX_BUCKETS: int = 10000
+    TRUSTED_PROXY_IPS: str = "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
     # 轻量 OCR 引擎参数
     OCR_INTRA_OP_THREADS: int = 4
@@ -66,6 +84,12 @@ class Settings(BaseSettings):
     LLM_API_BASE: str = "https://api.openai.com/v1"
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gpt-4o-mini"
+
+    # 可插拔向量检索后端（tfidf 本地零依赖默认 | openai_embedding 可选在线稠密语义向量）
+    RETRIEVER_BACKEND: Literal["tfidf", "openai_embedding"] = "tfidf"
+    EMBEDDING_API_BASE: str = ""
+    EMBEDDING_API_KEY: str = ""
+    EMBEDDING_MODEL: str = "text-embedding-3-small"
 
     # 文件上传限制与跨域白名单
     MAX_UPLOAD_MB: int = 20
@@ -84,7 +108,8 @@ class Settings(BaseSettings):
                     return f"sqlite:///{abs_path.as_posix()}"
             return self.DATABASE_URL
 
-        default_db = (PROJECT_ROOT / "data" / "app.db").resolve()
+        base_dir = BACKEND_DIR if PROJECT_ROOT == Path("/") else PROJECT_ROOT
+        default_db = (base_dir / "data" / "app.db").resolve()
         default_db.parent.mkdir(parents=True, exist_ok=True)
         return f"sqlite:///{default_db.as_posix()}"
 
@@ -95,9 +120,44 @@ class Settings(BaseSettings):
             p = Path(self.LOCAL_STORAGE_DIR)
             target = p if p.is_absolute() else (BACKEND_DIR / p).resolve()
         else:
-            target = (PROJECT_ROOT / "data" / "storage").resolve()
+            base_dir = BACKEND_DIR if PROJECT_ROOT == Path("/") else PROJECT_ROOT
+            target = (base_dir / "data" / "storage").resolve()
         target.mkdir(parents=True, exist_ok=True)
         return target
+
+    @property
+    def resolved_file_sign_secret(self) -> str:
+        """解析独立文件签名密钥：未显式配置时使用域隔离派生密钥，避免与 JWT 签名密钥直接复用。"""
+        raw = (self.FILE_SIGN_SECRET_KEY or "").strip()
+        if raw:
+            return raw
+        return hashlib.sha256(f"ocrwb-file-sign-domain-v1:{self.JWT_SECRET_KEY}".encode("utf-8")).hexdigest()
+
+    @property
+    def is_production_mode(self) -> bool:
+        """判断是否处于生产/容器部署模式。"""
+        return self.APP_MODE == "docker" or self.APP_ENV.strip().lower() in {"production", "prod"}
+
+    def validate_production_security(self) -> None:
+        """生产模式启动安全基线校验（Fail-Fast）：拦截默认弱密钥、密钥复用与默认教师邀请码。"""
+        if not self.is_production_mode:
+            return
+        errors: list[str] = []
+        jwt_key = (self.JWT_SECRET_KEY or "").strip()
+        file_key = (self.FILE_SIGN_SECRET_KEY or "").strip()
+        invite = (self.TEACHER_INVITE_CODE or "").strip()
+
+        if jwt_key in _DEFAULT_WEAK_JWT_SECRETS or len(jwt_key) < 32:
+            errors.append("JWT_SECRET_KEY 必须为非默认强随机密钥且长度不少于 32 字符")
+        if not file_key or file_key in _DEFAULT_WEAK_JWT_SECRETS or len(file_key) < 32:
+            errors.append("FILE_SIGN_SECRET_KEY 在生产模式必须显式配置且长度不少于 32 字符")
+        elif file_key == jwt_key:
+            errors.append("FILE_SIGN_SECRET_KEY 不得与 JWT_SECRET_KEY 复用同一密钥")
+        if invite in _DEFAULT_WEAK_INVITE_CODES or len(invite) < 8:
+            errors.append("TEACHER_INVITE_CODE 在生产模式必须覆盖默认值且长度不少于 8 字符")
+
+        if errors:
+            raise RuntimeError("生产安全校验失败（拒绝带弱配置启动）：" + "；".join(errors))
 
     @property
     def cors_origin_list(self) -> list[str]:

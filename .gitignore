@@ -17,7 +17,7 @@ frontend/.vite/
 
 # 运行期本地数据与密钥
 .env
-data/
+/data/
 backend/tests/.tmp_test_data/
 *.db
 *.db-journal

@@ -6,25 +6,36 @@
 3. 支持按用户/租户隔离维度实时构建错题向量空间，为 AI 辅导与 SSE 追问注入历史错题 RAG 上下文。
 """
 
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from functools import lru_cache
+import logging
 import re
 import threading
 import time
 from typing import Any
 
+import httpx
 import jieba
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.security import sign_file_url
+from app.core.tenant import get_user_tenant_id
 from app.models.question import WrongQuestion
+from app.models.user import User
 from app.services.knowledge_rules import (
     OFFLINE_KNOWLEDGE_RULES,
     get_covered_subjects,
     get_subject_aliases,
     normalize_subject_name,
+    register_rules_reload_hook,
 )
+
+logger = logging.getLogger(__name__)
 
 # 知识规则向量检索最低余弦相似度阈值，杜绝低分噪声跨科误召回
 MIN_KB_SCORE = 0.12
@@ -118,8 +129,11 @@ def _extract_semantic_tokens(
     return semantic
 
 
-def _build_question_hit(row: WrongQuestion, score: float) -> dict[str, Any]:
-    """构造统一的错题召回结果字典，实时生成 HMAC 防越权签名图片地址。"""
+def _build_question_hit(row: WrongQuestion, score: float, tenant_id: str | None = None) -> dict[str, Any]:
+    """构造统一的错题召回结果字典，实时生成绑定归属的 HMAC 防越权签名图片地址。"""
+    tid = tenant_id
+    if not tid and getattr(row, "user", None) is not None:
+        tid = getattr(row.user, "tenant_id", None)
     return {
         "source_type": "wrong_question",
         "question_id": row.id,
@@ -129,7 +143,7 @@ def _build_question_hit(row: WrongQuestion, score: float) -> dict[str, Any]:
         "stem_preview": row.stem_text[:120],
         "answer_text": row.answer_text,
         "error_reason": row.error_reason,
-        "source_img_url": sign_file_url(row.source_img_url),
+        "source_img_url": sign_file_url(row.source_img_url, tenant_id=tid, user_id=row.user_id),
         "has_image": bool(row.source_img_url),
         "wrong_count": row.wrong_count,
         "mastery_level": row.mastery_level,
@@ -138,8 +152,46 @@ def _build_question_hit(row: WrongQuestion, score: float) -> dict[str, Any]:
     }
 
 
-class LocalVectorIndex:
-    """线程安全轻量本地语义向量检索器（面向知识规则库与用户错题库）。"""
+class BaseVectorRetriever(ABC):
+    """可插拔向量检索策略抽象基类：统一本地 TF-IDF 轻量检索与在线稠密语义 Embedding 检索契约。"""
+
+    @abstractmethod
+    def is_pure_browse_query(self, query: str, subject: str | None = None) -> bool:
+        """判断当前查询是否为无实质考点词的纯浏览请求。"""
+
+    @abstractmethod
+    def invalidate_kb_index(self) -> None:
+        """规则热重载时清空知识规则向量矩阵缓存，下次查询按最新规则重建。"""
+
+    @abstractmethod
+    def search_knowledge_rules(
+        self,
+        query: str,
+        subject: str | None = None,
+        top_k: int = 3,
+    ) -> tuple[list[dict[str, Any]], float]:
+        """在结构化知识规则库中按余弦相似度检索最相关考点规则（同学科硬隔离）。"""
+
+    @abstractmethod
+    def search_user_questions(
+        self,
+        db: Session,
+        user_id: int,
+        query: str,
+        subject: str | None = None,
+        exclude_question_id: int | None = None,
+        top_k: int = 3,
+        enable_intent_routing: bool = True,
+    ) -> tuple[list[dict[str, Any]], float]:
+        """在指定用户的隔离错题库中检索最相关错题。"""
+
+    @abstractmethod
+    def stats(self) -> dict[str, Any]:
+        """返回检索引擎运行统计信息。"""
+
+
+class TfidfLocalRetriever(BaseVectorRetriever):
+    """线程安全轻量本地 TF-IDF + L2 归一化向量检索器（零重型模型依赖，适配 8GB 纯 CPU 离线运行）。"""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -192,6 +244,14 @@ class LocalVectorIndex:
         self._kb_meta = meta
         self._kb_ready = True
 
+    def invalidate_kb_index(self) -> None:
+        """规则热重载后失效内存 TF-IDF 矩阵，确保下次检索按最新规则集重建。"""
+        with self._lock:
+            self._kb_ready = False
+            self._kb_vectorizer = None
+            self._kb_matrix = None
+            self._kb_meta = []
+
     def is_pure_browse_query(self, query: str, subject: str | None = None) -> bool:
         """判断查询是否属于无实质考点词的纯泛浏览请求（用于跳过无关知识规则附带展示）。"""
         clean_q = (query or "").strip()
@@ -213,13 +273,13 @@ class LocalVectorIndex:
         top_k: int = 3,
     ) -> tuple[list[dict[str, Any]], float]:
         """在本地结构化知识规则向量空间执行余弦内积检索（同科硬隔离 + MIN_KB_SCORE 过滤），返回 (Top-K 结果, 耗时 ms)。"""
-        t0 = time.perf_counter()
         canonical_subj = normalize_subject_name(subject)
         covered_subjects = get_covered_subjects()
         enforce_same_subject = bool(canonical_subj and canonical_subj in covered_subjects)
 
         with self._lock:
             self._ensure_kb_index_locked()
+            t0 = time.perf_counter()
             assert self._kb_vectorizer is not None and self._kb_matrix is not None
             q_vec = self._kb_vectorizer.transform([query or ""]).toarray().astype(np.float32)[0]
             scores = self._kb_matrix @ q_vec
@@ -304,6 +364,9 @@ class LocalVectorIndex:
                 self._total_latency_ms += elapsed_ms
             return [], elapsed_ms
 
+        owner = db.get(User, user_id)
+        owner_tid = get_user_tenant_id(owner) if owner is not None else "default"
+
         # 纯泛浏览意图（无实质考点语义词）：直接跳过 TF-IDF，避免被停用词或指令词截胡
         if enable_intent_routing and broad_browse and not semantic_tokens:
             if want_latest:
@@ -318,7 +381,7 @@ class LocalVectorIndex:
                     key=lambda r: (r.updated_at or r.created_at, r.id),
                     reverse=True,
                 )
-            browse_hits = [_build_question_hit(row, 1.0) for row in ordered_rows[:top_k]]
+            browse_hits = [_build_question_hit(row, 1.0, tenant_id=owner_tid) for row in ordered_rows[:top_k]]
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             with self._lock:
                 self._total_queries += 1
@@ -349,7 +412,7 @@ class LocalVectorIndex:
             s_val = float(score)
             if s_val < 0.05:
                 continue
-            ranked.append(_build_question_hit(row, round(min(s_val, 0.9999), 4)))
+            ranked.append(_build_question_hit(row, round(min(s_val, 0.9999), 4), tenant_id=owner_tid))
 
         # 若用户明确按学科浏览或泛查个人错题/原图且词面未命中阈值，则按最新或高频+最新实时兜底召回本人错题
         if enable_intent_routing and not ranked and (subject is not None or broad_browse):
@@ -366,7 +429,7 @@ class LocalVectorIndex:
                     reverse=True,
                 )[:top_k]
             for row in fallback_rows:
-                ranked.append(_build_question_hit(row, 0.15))
+                ranked.append(_build_question_hit(row, 0.15, tenant_id=owner_tid))
 
         ranked.sort(key=lambda x: x["score"], reverse=True)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -390,4 +453,227 @@ class LocalVectorIndex:
             }
 
 
-local_vector_index = LocalVectorIndex()
+def _l2_normalize_matrix(vectors: list[list[float]]) -> np.ndarray:
+    """将稠密向量列表转为 float32 矩阵并按行执行 L2 归一化，防止零向量除零。"""
+    mat = np.asarray(vectors, dtype=np.float32)
+    if mat.ndim != 2 or mat.shape[0] == 0 or mat.shape[1] == 0:
+        raise ValueError("Embedding 向量矩阵维度无效")
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms = np.where(norms > 1e-12, norms, 1.0)
+    return mat / norms
+
+
+class OpenAICompatibleEmbeddingRetriever(BaseVectorRetriever):
+    """可插拔在线稠密语义 Embedding 检索器（兼容 OpenAI /v1/embeddings，上游故障自动无缝回退 TF-IDF）。"""
+
+    def __init__(
+        self,
+        fallback: TfidfLocalRetriever,
+        api_base: str,
+        api_key: str,
+        model: str = "text-embedding-3-small",
+        embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        self._fallback = fallback
+        self._api_base = (api_base or "https://api.openai.com/v1").rstrip("/")
+        self._api_key = (api_key or "").strip()
+        self._model = (model or "text-embedding-3-small").strip()
+        self._embed_fn = embed_fn
+        self._timeout = timeout_seconds
+        self._lock = threading.RLock()
+        self._kb_matrix: np.ndarray | None = None
+        self._kb_meta: list[dict[str, Any]] = []
+        self._total_queries = 0
+        self._total_latency_ms = 0.0
+        self._fallback_count = 0
+
+    def _embed_texts(self, texts: list[str]) -> np.ndarray:
+        if self._embed_fn is not None:
+            raw_vecs = self._embed_fn(texts)
+            if len(raw_vecs) != len(texts):
+                raise ValueError("自定义 embed_fn 返回向量条数与输入不一致")
+            return _l2_normalize_matrix(raw_vecs)
+
+        if not self._api_key:
+            raise RuntimeError("未配置 EMBEDDING_API_KEY")
+
+        resp = httpx.post(
+            f"{self._api_base}/embeddings",
+            headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
+            json={"model": self._model, "input": texts},
+            timeout=self._timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+        ordered = sorted(data, key=lambda x: int(x.get("index", 0)))
+        vecs = [item["embedding"] for item in ordered]
+        if len(vecs) != len(texts):
+            raise ValueError("远端 Embedding API 返回向量条数与请求不一致")
+        return _l2_normalize_matrix(vecs)
+
+    def is_pure_browse_query(self, query: str, subject: str | None = None) -> bool:
+        return self._fallback.is_pure_browse_query(query=query, subject=subject)
+
+    def invalidate_kb_index(self) -> None:
+        with self._lock:
+            self._kb_matrix = None
+            self._kb_meta = []
+
+    def _build_kb_docs_and_meta(self) -> tuple[list[str], list[dict[str, Any]]]:
+        docs: list[str] = []
+        meta: list[dict[str, Any]] = []
+        for rule in OFFLINE_KNOWLEDGE_RULES:
+            docs.append(
+                " ".join(
+                    [
+                        rule.subject,
+                        rule.title,
+                        " ".join(rule.keywords),
+                        " ".join(rule.associated_knowledge),
+                        rule.best_method_name,
+                        rule.best_method_reason,
+                    ]
+                )
+            )
+            # 严格对齐 TfidfLocalRetriever.search_knowledge_rules 的返回字典契约
+            meta.append(
+                {
+                    "source_type": "knowledge_rule",
+                    "rule_id": rule.rule_id,
+                    "subject": rule.subject,
+                    "title": rule.title,
+                    "best_method": rule.best_method_name,
+                    "knowledge": list(rule.associated_knowledge[:4]),
+                }
+            )
+        return docs, meta
+
+    def _get_or_build_kb_snapshot(self) -> tuple[np.ndarray, list[dict[str, Any]]]:
+        """双检锁构建知识库向量矩阵，网络 I/O 移至锁外执行避免阻塞并发查询与监控快照。"""
+        with self._lock:
+            if self._kb_matrix is not None:
+                return self._kb_matrix, self._kb_meta
+        docs, meta = self._build_kb_docs_and_meta()
+        mat = self._embed_texts(docs)
+        with self._lock:
+            if self._kb_matrix is None:
+                self._kb_matrix = mat
+                self._kb_meta = meta
+            return self._kb_matrix, self._kb_meta
+
+    def search_knowledge_rules(
+        self,
+        query: str,
+        subject: str | None = None,
+        top_k: int = 3,
+    ) -> tuple[list[dict[str, Any]], float]:
+        t0 = time.perf_counter()
+        try:
+            kb_matrix, kb_meta = self._get_or_build_kb_snapshot()
+            # 查询向量化在锁外执行，避免高并发场景下持锁阻塞网络 I/O
+            q_mat = self._embed_texts([query or ""])
+            if q_mat.shape[1] != kb_matrix.shape[1]:
+                raise ValueError("查询向量与索引向量维度不一致")
+            scores = (kb_matrix @ q_mat[0]).astype(np.float32)
+
+            canonical_subj = normalize_subject_name(subject)
+            covered_subjects = get_covered_subjects()
+            enforce_same_subject = bool(canonical_subj and canonical_subj in covered_subjects)
+
+            ranked: list[dict[str, Any]] = []
+            for idx, raw_score in enumerate(scores):
+                item = kb_meta[idx]
+                if enforce_same_subject and item["subject"] != canonical_subj:
+                    continue
+                score = max(0.0, min(1.0, float(raw_score)))
+                if score < MIN_KB_SCORE:
+                    continue
+                ranked.append({**item, "score": round(score, 4)})
+            ranked.sort(key=lambda x: x["score"], reverse=True)
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
+            with self._lock:
+                self._total_queries += 1
+                self._total_latency_ms += elapsed
+            return ranked[:top_k], elapsed
+        except Exception as exc:
+            logger.warning("在线 Embedding 检索失败，自动回退至本地 TF-IDF 检索器: %s", exc)
+            with self._lock:
+                self._fallback_count += 1
+            return self._fallback.search_knowledge_rules(query=query, subject=subject, top_k=top_k)
+
+    def search_user_questions(
+        self,
+        db: Session,
+        user_id: int,
+        query: str,
+        subject: str | None = None,
+        exclude_question_id: int | None = None,
+        top_k: int = 3,
+        enable_intent_routing: bool = True,
+    ) -> tuple[list[dict[str, Any]], float]:
+        return self._fallback.search_user_questions(
+            db=db,
+            user_id=user_id,
+            query=query,
+            subject=subject,
+            exclude_question_id=exclude_question_id,
+            top_k=top_k,
+            enable_intent_routing=enable_intent_routing,
+        )
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            dim = int(self._kb_matrix.shape[1]) if self._kb_matrix is not None else 0
+            avg_ms = round(self._total_latency_ms / self._total_queries, 3) if self._total_queries > 0 else 0.0
+            return {
+                "engine": "openai_compatible_embedding",
+                "model": self._model,
+                "indexed_kb_docs": len(self._kb_meta),
+                "vector_dim": dim,
+                "total_queries": self._total_queries,
+                "avg_latency_ms": avg_ms,
+                "fallback_count": self._fallback_count,
+            }
+
+
+# 兼容历史类名与单例导出
+LocalVectorIndex = TfidfLocalRetriever
+local_vector_index = TfidfLocalRetriever()
+
+
+@lru_cache(maxsize=4)
+def _build_cached_retriever(backend: str, api_base: str, api_key: str, model: str) -> BaseVectorRetriever:
+    if backend == "openai_embedding" and api_key:
+        return OpenAICompatibleEmbeddingRetriever(
+            fallback=local_vector_index,
+            api_base=api_base,
+            api_key=api_key,
+            model=model,
+        )
+    return local_vector_index
+
+
+def get_retriever() -> BaseVectorRetriever:
+    """检索策略工厂：按当前有效配置自动返回本地 TF-IDF 或在线稠密语义 Embedding 检索器。"""
+    settings = get_settings()
+    return _build_cached_retriever(
+        settings.RETRIEVER_BACKEND,
+        settings.EMBEDDING_API_BASE or settings.LLM_API_BASE,
+        settings.EMBEDDING_API_KEY or settings.LLM_API_KEY,
+        settings.EMBEDDING_MODEL,
+    )
+
+
+def _invalidate_all_retrievers() -> None:
+    local_vector_index.invalidate_kb_index()
+    try:
+        cur = get_retriever()
+        if cur is not local_vector_index:
+            cur.invalidate_kb_index()
+    except Exception:
+        pass
+    _build_cached_retriever.cache_clear()
+
+
+register_rules_reload_hook(_invalidate_all_retrievers)

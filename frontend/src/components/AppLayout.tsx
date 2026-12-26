@@ -128,9 +128,15 @@ export const AppLayout: React.FC = () => {
                 type="text"
                 size="small"
                 icon={<LogoutOutlined />}
-                onClick={() => {
-                  logout();
-                  navigate("/login");
+                onClick={async () => {
+                  try {
+                    await authApi.logout();
+                  } catch {
+                    // 即使后端不可达也强制清理本地态并回登录页
+                  } finally {
+                    logout();
+                    navigate("/login");
+                  }
                 }}
               >
                 退出

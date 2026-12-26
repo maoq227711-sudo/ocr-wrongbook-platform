@@ -10,7 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import sign_file_url
+from app.core.tenant import get_user_tenant_id
 from app.models.question import WrongQuestion
+from app.models.user import User
 
 # 关闭 jieba 冗余控制台日志
 jieba.setLogLevel(20)
@@ -70,6 +72,8 @@ def find_similar_questions(
         # 极端短文本导致空词表时回退纯字符序列比对
         tfidf_scores = [0.0] * len(candidates)
 
+    owner = db.get(User, user_id)
+    owner_tid = get_user_tenant_id(owner) if owner is not None else "default"
     matches: list[dict] = []
     for idx, cand in enumerate(candidates):
         cand_norm = cand_norms[idx]
@@ -87,7 +91,11 @@ def find_similar_questions(
                     "stem_text": cand.stem_text,
                     "answer_text": cand.answer_text,
                     "error_reason": cand.error_reason,
-                    "source_img_url": sign_file_url(cand.source_img_url),
+                    "source_img_url": sign_file_url(
+                        cand.source_img_url,
+                        tenant_id=owner_tid,
+                        user_id=cand.user_id,
+                    ),
                     "has_image": bool(cand.source_img_url),
                     "wrong_count": cand.wrong_count,
                     "mastery_level": cand.mastery_level,

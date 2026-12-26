@@ -56,9 +56,17 @@ services:
       CELERY_RESULT_BACKEND: redis://redis:6379/1
       CACHE_BACKEND: redis
       CACHE_REDIS_URL: redis://redis:6379/2
+      RATE_LIMIT_BACKEND: redis
+      # 生产启动会强制校验非默认值（Fail-Fast），部署前务必在 .env 中替换为高熵随机密钥
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-please-change-jwt-secret-in-prod-2026}
+      FILE_SIGN_SECRET_KEY: ${FILE_SIGN_SECRET_KEY:-please-change-file-sign-secret-in-prod-2026}
+      TEACHER_INVITE_CODE: ${TEACHER_INVITE_CODE:-TEACHER-2026}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
     ports:
-      - "8000:8000"
+      # 仅向宿主机本机环回暴露调试端口，公网统一经由 frontend Nginx 反向代理进入
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -84,6 +92,9 @@ services:
       CELERY_RESULT_BACKEND: redis://redis:6379/1
       CACHE_BACKEND: redis
       CACHE_REDIS_URL: redis://redis:6379/2
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-please-change-jwt-secret-in-prod-2026}
+      FILE_SIGN_SECRET_KEY: ${FILE_SIGN_SECRET_KEY:-please-change-file-sign-secret-in-prod-2026}
+      TEACHER_INVITE_CODE: ${TEACHER_INVITE_CODE:-TEACHER-2026}
       OCR_INTRA_OP_THREADS: 4
     depends_on:
       postgres:
@@ -98,6 +109,9 @@ services:
     restart: unless-stopped
     ports:
       - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
     depends_on:
       - backend
 

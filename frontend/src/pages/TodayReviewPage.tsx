@@ -1,7 +1,7 @@
 /** 艾宾浩斯遗忘曲线今日复习打卡页面（1/2/4/7/15/30天动态调度） */
 
 import React, { useEffect, useState } from "react";
-import { Button, Card, Empty, Image, Progress, Rate, Result, Space, Spin, Steps, Tag, message } from "antd";
+import { Button, Card, Image, Progress, Rate, Result, Space, Spin, Steps, Tag, message } from "antd";
 import { CheckOutlined, CloseOutlined, EyeOutlined, ReloadOutlined } from "@ant-design/icons";
 import { reviewApi } from "../api/endpoints";
 import { MarkdownKatex } from "../components/MarkdownKatex";

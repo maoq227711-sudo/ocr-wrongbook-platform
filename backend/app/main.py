@@ -4,24 +4,29 @@ from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from app.api.v1.metrics import assert_prometheus_scrape_allowed
 from app.api.v1.router import api_router
 from app.core.config import PROJECT_ROOT, get_settings
-from app.core.observability import ObservabilityMiddleware
+from app.core.observability import PROMETHEUS_CONTENT_TYPE, ObservabilityMiddleware, metrics_collector
+from app.core.rate_limit import rate_limiter
 from app.core.response import (
     BusinessException,
     ERR_INTERNAL,
     ERR_NOT_FOUND,
     ERR_VALIDATION,
 )
+from app.core.security import bearer_scheme
+from app.infra.cache import get_cache
 from app.infra.task_queue import LocalThreadQueue, get_task_queue
 
 logger = logging.getLogger(__name__)
@@ -55,6 +60,7 @@ async def _app_lifespan(_app: FastAPI):
 def create_app() -> FastAPI:
     """构造并配置 FastAPI 应用实例。"""
     settings = get_settings()
+    settings.validate_production_security()
 
     app = FastAPI(
         title=settings.APP_NAME,
@@ -123,6 +129,23 @@ def create_app() -> FastAPI:
     # 若已构建前端生产产物（frontend/dist），挂载为同源单端口应用，实现桌面快捷方式秒启与零跨域
     dist_dir = (PROJECT_ROOT / "frontend" / "dist").resolve()
     index_html = dist_dir / "index.html"
+
+    @app.get("/metrics", tags=["可观测监控"], summary="Prometheus 标准抓取端点（兼容浏览器前端监控页直达）")
+    async def root_prometheus_metrics(
+        request: Request,
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    ):
+        """Prometheus / curl 抓取返回标准 0.0.4 文本（仅限内网或管理员）；浏览器直接刷新 /metrics 返回 SPA 监控大屏。"""
+        accept = (request.headers.get("accept") or "").lower()
+        if "text/html" in accept and index_html.exists():
+            return FileResponse(str(index_html))
+        assert_prometheus_scrape_allowed(request, credentials)
+        body = metrics_collector.render_prometheus(
+            cache_stats=get_cache().stats(),
+            rate_limit_blocked=rate_limiter.blocked_total,
+        )
+        return PlainTextResponse(content=body, media_type=PROMETHEUS_CONTENT_TYPE)
+
     if index_html.exists():
         assets_dir = dist_dir / "assets"
         if assets_dir.exists():
@@ -131,7 +154,7 @@ def create_app() -> FastAPI:
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str):
             """为前端单页路由提供兜底响应，严格放行 /api 与 Swagger 路径并防止目录穿越。"""
-            if full_path.startswith("api/") or full_path in {"api", "docs", "redoc", "openapi.json"}:
+            if full_path.startswith("api/") or full_path in {"api", "docs", "redoc", "openapi.json", "metrics"}:
                 raise StarletteHTTPException(status_code=404, detail="请求的接口路径不存在")
             if full_path:
                 candidate = (dist_dir / full_path).resolve()

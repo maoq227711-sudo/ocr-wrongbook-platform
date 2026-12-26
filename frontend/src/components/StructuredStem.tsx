@@ -16,7 +16,7 @@ function parseStemAndOptions(raw: string): { mainStem: string; options: ParsedOp
   const lines = (raw || "").split(/\r?\n/);
   const stemLines: string[] = [];
   const options: ParsedOption[] = [];
-  const optRe = /^\s*([A-D])[\.、．]\s*(.+)$/;
+  const optRe = /^\s*([A-D])[.、．]\s*(.+)$/;
 
   for (const line of lines) {
     const m = line.match(optRe);

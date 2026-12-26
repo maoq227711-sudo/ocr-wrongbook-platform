@@ -1,7 +1,7 @@
-/** 全局登录态与角色状态管理（Zustand + localStorage 持久化） */
+/** 全局登录态与角色状态管理（Zustand + localStorage 持久化 + Axios 续期双向同步） */
 
 import { create } from "zustand";
-import { AUTH_TOKEN_KEY, AUTH_USER_KEY } from "../api/client";
+import { AUTH_TOKEN_KEY, AUTH_USER_KEY, bumpAuthSessionEpoch, registerAuthSyncHandlers } from "../api/client";
 import { useBasketStore } from "./basketStore";
 import type { UserInfo } from "../types";
 
@@ -27,8 +27,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   user: readStoredUser(),
   setAuth: (token, user) => {
     const prevUserId = get().user?.id;
-    // 切换账号时强制清空上一用户的组卷篮与 Agent 会话缓存，防止跨账号泄露题干或串话
+    // 切换账号时递增会话代次并强制清空上一用户的组卷篮与 Agent 会话缓存，防止跨账号泄露题干或串话
     if (prevUserId && prevUserId !== user.id) {
+      bumpAuthSessionEpoch();
       useBasketStore.getState().clear();
       try {
         sessionStorage.removeItem(`ocr_wrongbook_agent_session_${prevUserId}`);
@@ -45,6 +46,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ user });
   },
   logout: () => {
+    bumpAuthSessionEpoch();
     const prevUserId = get().user?.id;
     localStorage.removeItem(AUTH_TOKEN_KEY);
     localStorage.removeItem(AUTH_USER_KEY);
@@ -58,3 +60,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ token: null, user: null });
   },
 }));
+
+// 注册 Axios 续期/失效回调，保证内存 Zustand store 与 localStorage 始终严格同步
+registerAuthSyncHandlers({
+  onTokenRefreshed: (token, user) => {
+    useAuthStore.setState((prev) => ({
+      token,
+      user: user ?? prev.user,
+    }));
+  },
+  onSessionExpired: () => {
+    useAuthStore.getState().logout();
+  },
+});

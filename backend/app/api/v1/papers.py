@@ -18,6 +18,7 @@ from app.core.response import (
     ok,
 )
 from app.core.security import assert_owner_or_admin, get_current_user, sign_file_url
+from app.core.tenant import get_user_tenant_id
 from app.infra.database import get_db
 from app.infra.storage import StorageBackend, get_storage
 from app.models.ocr_task import OcrTask
@@ -34,25 +35,27 @@ ALLOWED_PDF_EXTS = {".pdf"}
 MAX_RENDERED_SIDE = 2400
 
 
-def _sign_paper_dict(paper: ExamPaper) -> dict:
-    """将试卷模型序列化并为所有受保护图片/文件 URL 附加短时效 HMAC 签名。"""
+def _sign_paper_dict(paper: ExamPaper, tenant_id: str | None = None) -> dict:
+    """将试卷模型序列化并为所有受保护图片/文件 URL 附加短时效租户绑定 HMAC 签名。"""
     data = PaperOut.model_validate(paper).model_dump(mode="json")
-    data["file_url"] = sign_file_url(data.get("file_url")) or data.get("file_url")
+    uid = paper.user_id
+    data["file_url"] = sign_file_url(data.get("file_url"), tenant_id=tenant_id, user_id=uid) or data.get("file_url")
     signed_pages: list[dict] = []
     for p in data.get("pages_json") or []:
         page_copy = dict(p)
         if page_copy.get("img_url"):
-            page_copy["img_url"] = sign_file_url(page_copy["img_url"])
+            page_copy["img_url"] = sign_file_url(page_copy["img_url"], tenant_id=tenant_id, user_id=uid)
         signed_pages.append(page_copy)
     data["pages_json"] = signed_pages
     return data
 
 
-def _sign_task_dict(task: OcrTask) -> dict:
+def _sign_task_dict(task: OcrTask, tenant_id: str | None = None) -> dict:
     """序列化 OCR 任务并签名裁剪图与预处理图 URL。"""
     data = OcrTaskOut.model_validate(task).model_dump(mode="json")
-    data["cropped_img_url"] = sign_file_url(data.get("cropped_img_url"))
-    data["preprocessed_img_url"] = sign_file_url(data.get("preprocessed_img_url"))
+    uid = task.user_id
+    data["cropped_img_url"] = sign_file_url(data.get("cropped_img_url"), tenant_id=tenant_id, user_id=uid)
+    data["preprocessed_img_url"] = sign_file_url(data.get("preprocessed_img_url"), tenant_id=tenant_id, user_id=uid)
     return data
 
 
@@ -199,7 +202,7 @@ def upload_paper(
             storage.delete(cat, fname)
         raise
 
-    return ok(_sign_paper_dict(paper), message="试卷上传成功")
+    return ok(_sign_paper_dict(paper, tenant_id=get_user_tenant_id(current_user)), message="试卷上传成功")
 
 
 @router.get("", summary="分页获取当前用户的试卷列表")
@@ -230,9 +233,10 @@ def list_papers(
             .limit(page_size)
         ).all()
     )
+    tid = get_user_tenant_id(current_user)
     return ok(
         {
-            "items": [_sign_paper_dict(r) for r in rows],
+            "items": [_sign_paper_dict(r, tenant_id=tid) for r in rows],
             "total": total,
             "page": page,
             "page_size": page_size,
@@ -255,8 +259,9 @@ def get_paper_detail(
     tasks = list(
         db.scalars(select(OcrTask).where(OcrTask.paper_id == paper.id).order_by(OcrTask.id.desc())).all()
     )
-    data = _sign_paper_dict(paper)
-    data["tasks"] = [_sign_task_dict(t) for t in tasks]
+    tid = get_user_tenant_id(current_user)
+    data = _sign_paper_dict(paper, tenant_id=tid)
+    data["tasks"] = [_sign_task_dict(t, tenant_id=tid) for t in tasks]
     return ok(data)
 
 

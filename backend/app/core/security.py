@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -13,23 +14,38 @@ from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from app.core.auth_state import token_revocation_store
 from app.core.config import get_settings
 from app.core.response import BusinessException, ERR_FORBIDDEN, ERR_UNAUTHORIZED
 from app.infra.database import get_db
 from app.models.user import User
 
 bearer_scheme = HTTPBearer(auto_error=False)
+REFRESH_COOKIE_NAME = "ocr_refresh_token"
 
 
-def _compute_file_sig(category: str, filename: str, exp: int) -> str:
-    """使用服务端密钥计算 HMAC-SHA256 文件访问签名，防止未授权读取与路径篡改。"""
+def _compute_file_sig(
+    category: str,
+    filename: str,
+    exp: int,
+    tenant_id: str | None = None,
+    user_id: int | None = None,
+) -> str:
+    """使用独立文件签名密钥计算 HMAC-SHA256 文件访问签名，并绑定租户与用户归属防止越权传播。"""
     settings = get_settings()
-    msg = f"{category}/{filename}:{exp}".encode("utf-8")
-    return hmac.new(settings.JWT_SECRET_KEY.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+    tid = (tenant_id or "").strip()
+    uid = "" if user_id is None else str(int(user_id))
+    msg = f"{category}/{filename}:{exp}:{tid}:{uid}".encode("utf-8")
+    return hmac.new(settings.resolved_file_sign_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
 
 
-def sign_file_url(url: str | None, expire_seconds: int | None = None) -> str | None:
-    """为 /api/v1/files/{category}/{filename} 附加短时效 HMAC 签名查询参数。"""
+def sign_file_url(
+    url: str | None,
+    expire_seconds: int | None = None,
+    tenant_id: str | None = None,
+    user_id: int | None = None,
+) -> str | None:
+    """为 /api/v1/files/{category}/{filename} 附加短时效、独立密钥且绑定租户/用户的 HMAC 签名参数。"""
     if not url or not url.startswith("/api/v1/files/"):
         return url
     parts = urlsplit(url)
@@ -40,20 +56,33 @@ def sign_file_url(url: str | None, expire_seconds: int | None = None) -> str | N
     category, filename = segs[0], segs[1]
     ttl = expire_seconds if expire_seconds is not None else get_settings().FILE_URL_SIGN_EXPIRE_SECONDS
     exp = int(time.time()) + max(60, ttl)
-    sig = _compute_file_sig(category, filename, exp)
+    tid = (tenant_id or "").strip()
+    sig = _compute_file_sig(category, filename, exp, tenant_id=tid, user_id=user_id)
 
-    existing_qs = [(k, v) for k, v in parse_qsl(parts.query) if k not in {"exp", "sig"}]
-    existing_qs.extend([("exp", str(exp)), ("sig", sig)])
+    existing_qs = [(k, v) for k, v in parse_qsl(parts.query) if k not in {"exp", "sig", "tid", "uid"}]
+    existing_qs.append(("exp", str(exp)))
+    if tid:
+        existing_qs.append(("tid", tid))
+    if user_id is not None:
+        existing_qs.append(("uid", str(int(user_id))))
+    existing_qs.append(("sig", sig))
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(existing_qs), parts.fragment))
 
 
-def verify_file_signature(category: str, filename: str, exp: int | None, sig: str | None) -> bool:
-    """校验文件访问签名是否在有效期内且与服务端 HMAC 一致（防时序攻击）。"""
+def verify_file_signature(
+    category: str,
+    filename: str,
+    exp: int | None,
+    sig: str | None,
+    tenant_id: str | None = None,
+    user_id: int | None = None,
+) -> bool:
+    """校验文件访问签名是否在有效期内、租户/用户绑定一致且与独立服务端 HMAC 匹配（防时序攻击）。"""
     if exp is None or not sig:
         return False
     if int(time.time()) > exp:
         return False
-    expected = _compute_file_sig(category, filename, exp)
+    expected = _compute_file_sig(category, filename, exp, tenant_id=tenant_id, user_id=user_id)
     return hmac.compare_digest(expected, sig)
 
 
@@ -72,8 +101,13 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(user_id: int, username: str, role: str) -> str:
-    """签发带过期时间的 JWT Access Token。"""
+def create_access_token(
+    user_id: int,
+    username: str,
+    role: str,
+    tenant_id: str = "default",
+) -> str:
+    """签发短效 JWT Access Token（含唯一 jti 与 typ=access 声明，支持服务端登出即刻撤销）。"""
     settings = get_settings()
     now = datetime.now(timezone.utc)
     expire = now + timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
@@ -81,21 +115,76 @@ def create_access_token(user_id: int, username: str, role: str) -> str:
         "sub": str(user_id),
         "username": username,
         "role": role,
+        "tid": tenant_id,
+        "typ": "access",
+        "jti": uuid.uuid4().hex,
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }
     return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 
+def create_refresh_token(
+    user_id: int,
+    username: str,
+    role: str,
+    tenant_id: str = "default",
+    family_id: str | None = None,
+) -> tuple[str, str, str]:
+    """签发用于单次轮换的 Refresh Token；返回 (token, jti, family_id)。"""
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(days=settings.JWT_REFRESH_EXPIRE_DAYS)
+    jti = uuid.uuid4().hex
+    fid = family_id or uuid.uuid4().hex
+    payload = {
+        "sub": str(user_id),
+        "username": username,
+        "role": role,
+        "tid": tenant_id,
+        "typ": "refresh",
+        "jti": jti,
+        "fid": fid,
+        "iat": int(now.timestamp()),
+        "exp": int(expire.timestamp()),
+    }
+    token = jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    return token, jti, fid
+
+
 def decode_access_token(token: str) -> dict:
-    """解析并校验 JWT Token，失败统一抛出未授权业务异常。"""
+    """解析并校验 JWT Access Token（拒绝 Refresh Token 混用与已登出黑名单令牌）。"""
     settings = get_settings()
     try:
-        return jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
     except jwt.ExpiredSignatureError as exc:
         raise BusinessException("登录凭证已过期，请重新登录", code=ERR_UNAUTHORIZED, http_status=401) from exc
     except jwt.InvalidTokenError as exc:
         raise BusinessException("无效的登录凭证", code=ERR_UNAUTHORIZED, http_status=401) from exc
+
+    tok_type = payload.get("typ")
+    if tok_type is not None and tok_type != "access":
+        raise BusinessException("无效的访问令牌类型", code=ERR_UNAUTHORIZED, http_status=401)
+
+    jti = str(payload.get("jti") or "")
+    if jti and token_revocation_store.is_jti_revoked(jti):
+        raise BusinessException("登录凭证已失效，请重新登录", code=ERR_UNAUTHORIZED, http_status=401)
+    return payload
+
+
+def decode_refresh_token(token: str) -> dict:
+    """解析并校验 Refresh Token 签名与类型（重放与令牌族吊销由轮换逻辑原子判定）。"""
+    settings = get_settings()
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError as exc:
+        raise BusinessException("刷新凭证已过期，请重新登录", code=ERR_UNAUTHORIZED, http_status=401) from exc
+    except jwt.InvalidTokenError as exc:
+        raise BusinessException("无效的刷新凭证", code=ERR_UNAUTHORIZED, http_status=401) from exc
+
+    if payload.get("typ") != "refresh" or not payload.get("jti") or not payload.get("fid"):
+        raise BusinessException("刷新凭证格式无效", code=ERR_UNAUTHORIZED, http_status=401)
+    return payload
 
 
 def get_current_user(
@@ -114,6 +203,14 @@ def get_current_user(
     user = db.get(User, int(user_id_str))
     if user is None:
         raise BusinessException("当前用户不存在或已被移除", code=ERR_UNAUTHORIZED, http_status=401)
+
+    from app.core.tenant import assert_tenant_active, get_user_tenant_id, set_pg_tenant_context
+
+    tid = get_user_tenant_id(user)
+    is_admin = user.role == "admin"
+    if not is_admin:
+        assert_tenant_active(db, tid, auto_create=False)
+    set_pg_tenant_context(db, tid, is_admin=is_admin)
     return user
 
 

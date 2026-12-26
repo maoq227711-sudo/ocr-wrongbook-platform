@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.response import BusinessException, ERR_NOT_FOUND, ok
 from app.core.security import assert_owner_or_admin, get_current_user, sign_file_url
+from app.core.tenant import get_user_tenant_id
 from app.infra.cache import invalidate_user_analytics_cache
 from app.infra.database import get_db
 from app.models.question import WrongQuestion
@@ -46,9 +47,11 @@ def get_today_reviews(
         ).all()
     )
 
+    tid = get_user_tenant_id(current_user)
+
     def _sign_q(q: WrongQuestion) -> dict:
         d = QuestionOut.model_validate(q).model_dump(mode="json")
-        d["source_img_url"] = sign_file_url(d.get("source_img_url"))
+        d["source_img_url"] = sign_file_url(d.get("source_img_url"), tenant_id=tid, user_id=q.user_id)
         return d
 
     data = {
@@ -81,7 +84,11 @@ def submit_review(
     invalidate_user_analytics_cache(current_user.id)
 
     q_dict = QuestionOut.model_validate(question).model_dump(mode="json")
-    q_dict["source_img_url"] = sign_file_url(q_dict.get("source_img_url"))
+    q_dict["source_img_url"] = sign_file_url(
+        q_dict.get("source_img_url"),
+        tenant_id=get_user_tenant_id(current_user),
+        user_id=question.user_id,
+    )
     return ok(
         {
             "question": q_dict,
