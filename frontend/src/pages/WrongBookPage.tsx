@@ -20,6 +20,7 @@ import {
   Switch,
   Tag,
   TreeSelect,
+  Upload,
   message,
 } from "antd";
 import {
@@ -36,6 +37,7 @@ import {
   SearchOutlined,
   ShoppingCartOutlined,
   SplitCellsOutlined,
+  UploadOutlined,
 } from "@ant-design/icons";
 import { questionApi, tagApi } from "../api/endpoints";
 import { AiAssistantModal } from "../components/AiAssistantModal";
@@ -93,6 +95,7 @@ export const WrongBookPage: React.FC = () => {
   const [editReason, setEditReason] = useState<ErrorReason>("concept_unclear");
   const [editMastery, setEditMastery] = useState(1);
   const [editTagIds, setEditTagIds] = useState<number[]>([]);
+  const [editUploadingImg, setEditUploadingImg] = useState(false);
 
   // 手工录题弹窗
   const [manualOpen, setManualOpen] = useState(false);
@@ -102,6 +105,7 @@ export const WrongBookPage: React.FC = () => {
   const [manualAnswer, setManualAnswer] = useState("");
   const [manualReason, setManualReason] = useState<ErrorReason>("concept_unclear");
   const [manualNote, setManualNote] = useState("");
+  const [manualImageFile, setManualImageFile] = useState<File | null>(null);
   const [manualSaving, setManualSaving] = useState(false);
 
   const loadTags = () => {
@@ -191,7 +195,7 @@ export const WrongBookPage: React.FC = () => {
     }
     setManualSaving(true);
     try {
-      await questionApi.create({
+      const createdRes = await questionApi.create({
         subject: manualSubject,
         question_type: manualType,
         stem_text: manualStem,
@@ -202,15 +206,37 @@ export const WrongBookPage: React.FC = () => {
         tag_ids: [],
         ignore_duplicate: true,
       });
-      message.success("错题已录入");
+      if (manualImageFile && createdRes.question?.id) {
+        await questionApi.uploadImage(createdRes.question.id, manualImageFile);
+        message.success("错题与原题图片已入库，AI 检索与复习将实时展示原图");
+      } else {
+        message.success("错题已录入");
+      }
       setManualOpen(false);
       setManualStem("");
       setManualAnswer("");
       setManualNote("");
+      setManualImageFile(null);
       await loadQuestions(1);
     } finally {
       setManualSaving(false);
     }
+  };
+
+  const handleEditUploadImage = async (file: File) => {
+    if (!editing) return false;
+    setEditUploadingImg(true);
+    try {
+      const updated = await questionApi.uploadImage(editing.id, file);
+      setEditing(updated);
+      message.success("原题图片已更新，AI 检索与复习将实时同步展示");
+      await loadQuestions(page);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : "上传原题图片失败");
+    } finally {
+      setEditUploadingImg(false);
+    }
+    return false;
   };
 
   const toggleCardAnswer = (id: number) => {
@@ -575,16 +601,38 @@ export const WrongBookPage: React.FC = () => {
         }
       >
         <div className="space-y-4">
-          {editing?.source_img_url && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-center">
-              <div className="text-xs text-slate-500 mb-2 text-left">原题裁剪截图对照（边看题边写解析）</div>
-              <Image
-                src={editing.source_img_url}
-                alt="原题截图"
-                style={{ maxHeight: 240, objectFit: "contain" }}
-              />
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="text-xs text-slate-600 font-medium">
+                原题裁剪截图（支持随时补传或更换，AI Agent 检索与复习实时同步展示）
+              </div>
+              <Upload
+                accept=".jpg,.jpeg,.png,.webp,.bmp"
+                showUploadList={false}
+                beforeUpload={(file) => {
+                  void handleEditUploadImage(file);
+                  return false;
+                }}
+              >
+                <Button size="small" icon={<UploadOutlined />} loading={editUploadingImg}>
+                  {editing?.source_img_url ? "更换原题图片" : "上传原题图片"}
+                </Button>
+              </Upload>
             </div>
-          )}
+            {editing?.source_img_url ? (
+              <div className="text-center">
+                <Image
+                  src={editing.source_img_url}
+                  alt="原题截图"
+                  style={{ maxHeight: 240, objectFit: "contain" }}
+                />
+              </div>
+            ) : (
+              <div className="text-xs text-slate-400 text-center py-4 border border-dashed border-slate-200 rounded-lg bg-white">
+                当前错题尚未绑定原题图片，点击右上角即可上传单题原图
+              </div>
+            )}
+          </div>
 
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -727,6 +775,15 @@ export const WrongBookPage: React.FC = () => {
                   </Space>
                   <Rate disabled value={item.mastery_level} className="text-xs" />
                 </div>
+                {item.source_img_url && (
+                  <div className="rounded-lg border border-slate-200 bg-white p-2 text-center">
+                    <Image
+                      src={item.source_img_url}
+                      alt={`相似错题 #${item.id} 原图`}
+                      style={{ maxHeight: 200, objectFit: "contain" }}
+                    />
+                  </div>
+                )}
                 <div className="text-xs text-slate-700 bg-white rounded-lg border border-slate-100 p-2.5">
                   <StructuredStem stem={item.stem_text} />
                 </div>
@@ -781,6 +838,32 @@ export const WrongBookPage: React.FC = () => {
             onChange={(e) => setManualNote(e.target.value)}
             placeholder="记录错因反思笔记"
           />
+          <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/80 p-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-slate-600">
+              {manualImageFile
+                ? `已选择原题图片：${manualImageFile.name}`
+                : "可选：附带一张错题原图（录入后在错题本与 AI Agent 工作台均直接展示原图）"}
+            </div>
+            <Space size={6}>
+              {manualImageFile && (
+                <Button size="small" type="text" danger onClick={() => setManualImageFile(null)}>
+                  清除
+                </Button>
+              )}
+              <Upload
+                accept=".jpg,.jpeg,.png,.webp,.bmp"
+                showUploadList={false}
+                beforeUpload={(file) => {
+                  setManualImageFile(file);
+                  return false;
+                }}
+              >
+                <Button size="small" icon={<UploadOutlined />}>
+                  选择原题图片
+                </Button>
+              </Upload>
+            </Space>
+          </div>
         </div>
       </Modal>
     </div>

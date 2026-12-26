@@ -26,6 +26,7 @@ jieba.setLogLevel(logging.ERROR)
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
 
 from app.core.config import get_settings  # noqa: E402
+from app.core.security import sign_file_url  # noqa: E402
 from app.core.tenant import get_user_tenant_id  # noqa: E402
 from app.infra.database import SessionLocal  # noqa: E402
 from app.models.question import WrongQuestion  # noqa: E402
@@ -131,6 +132,8 @@ def execute_mcp_recall_due_reviews(
             "stem_text": q.stem_text,
             "answer_text": q.answer_text,
             "error_reason": q.error_reason,
+            "source_img_url": sign_file_url(q.source_img_url),
+            "has_image": bool(q.source_img_url),
             "wrong_count": q.wrong_count,
             "mastery_level": q.mastery_level,
             "review_stage": q.review_stage,

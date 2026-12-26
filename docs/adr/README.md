@@ -9,3 +9,4 @@
 | [ADR-003](./ADR-003-mcp-dual-transport-and-rbac-isolation.md) | 标准 MCP Server 双模传输与 JWT/RBAC 防越权隔离 | 已采纳 | **23/23 pytest 全绿**，跨用户 IDOR 精准拦截 |
 | [ADR-004](./ADR-004-langchain-agent-memory-and-eval.md) | LangChain 工具注册中心、多租户会话记忆与 Agent 自动化评测 | 已采纳 | 10 用例评测 **100% 工具/记忆/溯源达标**（稳态 P95 **22.36 ms**），**27/27 pytest 全绿** |
 | [ADR-005](./ADR-005-context-window-budget-and-agent-workflow.md) | Context Window Token 预算自动压缩、三阶段复习 Workflow 与全栈 Agent 工作台 | 已采纳 | 新增 `/agent` 前端工作台与三步 DAG 规划流，**29/29 pytest 全绿**，78 文件 SAST **0 高危** |
+| [ADR-006](./ADR-006-multimodal-agent-question-cards-and-dual-mode-workbench.md) | AI Agent 多模态原题图文卡片召回、实时错题补图同步与工作台双模切换 | 已采纳 | Agent/Workflow 原图动态 HMAC 签发与实时同步，`/agent` 离线/在线双模切换，**30/30 pytest 全绿** |

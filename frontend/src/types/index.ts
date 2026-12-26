@@ -158,7 +158,13 @@ export interface WrongQuestion {
 export interface SimilarQuestion {
   id: number;
   subject: string;
+  question_type?: QuestionType;
   stem_text: string;
+  answer_text?: string;
+  error_reason?: ErrorReason;
+  source_img_url?: string | null;
+  has_image?: boolean;
+  tags?: string[];
   wrong_count: number;
   mastery_level: number;
   similarity: number;
@@ -306,6 +312,25 @@ export interface AgentStepTrace {
   used_memory_ref?: boolean;
 }
 
+export interface AgentQuestionCard {
+  question_id: number;
+  subject: string;
+  question_type: QuestionType;
+  stem_text: string;
+  stem_preview: string;
+  answer_text: string;
+  error_reason: ErrorReason;
+  wrong_count: number;
+  mastery_level: number;
+  tags: string[];
+  source_img_url: string | null;
+  has_image: boolean;
+  is_due_now: boolean;
+  score?: number | null;
+  similarity?: number | null;
+  relation: "vector_hit" | "due_review" | "similar_question" | "diagnosed_source" | string;
+}
+
 export interface AgentChatResponse {
   trace_id: string;
   session_id: string;
@@ -314,6 +339,7 @@ export interface AgentChatResponse {
   used_memory: boolean;
   steps: AgentStepTrace[];
   citations: Array<Record<string, unknown>>;
+  question_cards?: AgentQuestionCard[];
   memory_snapshot: AgentMemorySnapshot;
   total_latency_ms: number;
 }
@@ -330,9 +356,16 @@ export interface StudyPlanWorkflowResponse {
   action_items: Array<{
     question_id: number;
     subject: string;
+    question_type?: QuestionType;
+    stem_text?: string;
     stem_preview: string;
+    answer_text?: string;
+    source_img_url?: string | null;
+    has_image?: boolean;
     is_due_now: boolean;
     wrong_count: number;
+    mastery_level?: number;
+    tags?: string[];
     associated_knowledge: string[];
     recommended_method: string;
     error_diagnosis: string;

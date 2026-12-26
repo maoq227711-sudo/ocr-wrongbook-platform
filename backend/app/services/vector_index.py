@@ -17,6 +17,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.security import sign_file_url
 from app.models.question import WrongQuestion
 from app.services.knowledge_rules import OFFLINE_KNOWLEDGE_RULES
 
@@ -183,13 +184,48 @@ class LocalVectorIndex:
                     "source_type": "wrong_question",
                     "question_id": row.id,
                     "subject": row.subject,
+                    "question_type": row.question_type,
+                    "stem_text": row.stem_text,
                     "stem_preview": row.stem_text[:120],
+                    "answer_text": row.answer_text,
+                    "error_reason": row.error_reason,
+                    "source_img_url": sign_file_url(row.source_img_url),
+                    "has_image": bool(row.source_img_url),
                     "wrong_count": row.wrong_count,
                     "mastery_level": row.mastery_level,
                     "tags": [t.name for t in row.tags],
                     "score": round(min(s_val, 0.9999), 4),
                 }
             )
+        # 若用户明确按学科浏览或泛查个人错题/原图且词面未命中阈值，则按高频+最新实时兜底召回本人错题
+        broad_intent = any(
+            kw in query for kw in ("所有错题", "全部错题", "我的错题", "最新错题", "错题本", "错题图片", "原图", "看看错题")
+        )
+        if not ranked and (subject is not None or broad_intent):
+            fallback_rows = sorted(
+                rows,
+                key=lambda r: (r.wrong_count, r.updated_at or r.created_at),
+                reverse=True,
+            )[:top_k]
+            for row in fallback_rows:
+                ranked.append(
+                    {
+                        "source_type": "wrong_question",
+                        "question_id": row.id,
+                        "subject": row.subject,
+                        "question_type": row.question_type,
+                        "stem_text": row.stem_text,
+                        "stem_preview": row.stem_text[:120],
+                        "answer_text": row.answer_text,
+                        "error_reason": row.error_reason,
+                        "source_img_url": sign_file_url(row.source_img_url),
+                        "has_image": bool(row.source_img_url),
+                        "wrong_count": row.wrong_count,
+                        "mastery_level": row.mastery_level,
+                        "tags": [t.name for t in row.tags],
+                        "score": 0.15,
+                    }
+                )
         ranked.sort(key=lambda x: x["score"], reverse=True)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         with self._lock:

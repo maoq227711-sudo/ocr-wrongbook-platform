@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
+from PIL import Image as PilImage
 
 from app.infra.database import SessionLocal
 from app.models.user import User
@@ -309,3 +311,110 @@ def test_study_plan_three_stage_workflow_endpoint_and_isolation(client: TestClie
     )
     assert res_b.status_code == 200
     assert res_b.json()["data"]["action_items"] == []
+
+
+def _make_sample_png_bytes(color: tuple[int, int, int] = (37, 99, 235)) -> bytes:
+    """生成用于端到端测试的合法 PNG 字节流。"""
+    img = PilImage.new("RGB", (120, 60), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_multimodal_question_cards_realtime_sync_and_hmac_access(client: TestClient) -> None:
+    """验证多模态原题图片上传、AI Agent/Workflow 实时图文卡片同步、HMAC 签名防伪与跨用户隔离。"""
+    headers_a = register_and_login(client, "mm_card_user_a", role="student")
+    headers_b = register_and_login(client, "mm_card_user_b", role="student")
+
+    # 1. 创建第一道高数错题并上传原题图片
+    q1 = _create_question(
+        client,
+        headers_a,
+        "高等数学",
+        "求定积分 int_0^1 x * e^x dx，使用分部积分法计算。",
+    )
+    up1 = client.post(
+        f"/api/v1/questions/{q1}/image",
+        headers=headers_a,
+        files={"file": ("crop_q1.png", _make_sample_png_bytes((20, 120, 220)), "image/png")},
+    )
+    assert up1.status_code == 200
+    signed_url_1 = up1.json()["data"]["source_img_url"]
+    assert signed_url_1 and "exp=" in signed_url_1 and "sig=" in signed_url_1
+
+    # 2. 跨用户 IDOR 防护：User B 企图覆盖 User A 错题图片必须 403 拒绝
+    idor_up = client.post(
+        f"/api/v1/questions/{q1}/image",
+        headers=headers_b,
+        files={"file": ("hack.png", _make_sample_png_bytes((255, 0, 0)), "image/png")},
+    )
+    assert idor_up.status_code == 403
+
+    # 3. 立即通过 AI Agent 检索错题，验证 question_cards 带出真实可访问的 HMAC 签名原图
+    chat1 = client.post(
+        "/api/v1/agent/chat",
+        headers=headers_a,
+        json={"query": "帮我检索高等数学分部积分法相关错题", "session_id": "mm-sync-sess"},
+    )
+    assert chat1.status_code == 200
+    d1 = chat1.json()["data"]
+    cards1 = d1.get("question_cards") or []
+    assert len(cards1) >= 1
+    c1 = next((c for c in cards1 if c["question_id"] == q1), None)
+    assert c1 is not None
+    assert c1["has_image"] is True
+    assert c1["source_img_url"] and "sig=" in c1["source_img_url"]
+
+    # 验证返回的 HMAC 签名图片 URL 可直接访问获取真实 PNG，且篡改签名会被拒
+    img_resp = client.get(c1["source_img_url"])
+    assert img_resp.status_code == 200
+    assert img_resp.headers["content-type"].startswith("image/")
+    tampered_url = c1["source_img_url"] + "0"
+    assert client.get(tampered_url).status_code == 401
+
+    # 4. 动态新增第二道错题并绑定新原题图片，验证无需重建缓存即可在 Agent 泛查与 Workflow 中实时同步出图
+    q2 = _create_question(
+        client,
+        headers_a,
+        "数据结构",
+        "二叉搜索树中序遍历与平衡旋转调整过程图示。",
+    )
+    up2 = client.post(
+        f"/api/v1/questions/{q2}/image",
+        headers=headers_a,
+        files={"file": ("crop_q2.png", _make_sample_png_bytes((16, 185, 129)), "image/png")},
+    )
+    assert up2.status_code == 200
+
+    chat_all = client.post(
+        "/api/v1/agent/chat",
+        headers=headers_a,
+        json={"query": "展示我错题本里最新的带图错题", "session_id": "mm-sync-sess"},
+    )
+    assert chat_all.status_code == 200
+    cards_all = chat_all.json()["data"].get("question_cards") or []
+    card_ids = {c["question_id"] for c in cards_all}
+    assert q2 in card_ids
+    c2 = next(c for c in cards_all if c["question_id"] == q2)
+    assert c2["has_image"] is True and c2["source_img_url"]
+
+    wf = client.post(
+        "/api/v1/agent/workflows/study-plan",
+        headers=headers_a,
+        json={"subject": "", "limit": 5},
+    )
+    assert wf.status_code == 200
+    wf_items = wf.json()["data"]["action_items"]
+    wf_q2 = next((it for it in wf_items if it["question_id"] == q2), None)
+    assert wf_q2 is not None
+    assert wf_q2["has_image"] is True
+    assert wf_q2["source_img_url"] and "sig=" in wf_q2["source_img_url"]
+
+    # 5. User B 检索不得看到 User A 的任何原题图片卡片
+    chat_b = client.post(
+        "/api/v1/agent/chat",
+        headers=headers_b,
+        json={"query": "展示我错题本里最新的带图错题", "session_id": "mm-sync-sess"},
+    )
+    assert chat_b.status_code == 200
+    assert chat_b.json()["data"].get("question_cards") == []

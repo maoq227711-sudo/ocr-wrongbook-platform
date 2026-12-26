@@ -9,6 +9,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.security import sign_file_url
 from app.models.question import WrongQuestion
 
 # 关闭 jieba 冗余控制台日志
@@ -82,9 +83,15 @@ def find_similar_questions(
                 {
                     "id": cand.id,
                     "subject": cand.subject,
+                    "question_type": cand.question_type,
                     "stem_text": cand.stem_text,
+                    "answer_text": cand.answer_text,
+                    "error_reason": cand.error_reason,
+                    "source_img_url": sign_file_url(cand.source_img_url),
+                    "has_image": bool(cand.source_img_url),
                     "wrong_count": cand.wrong_count,
                     "mastery_level": cand.mastery_level,
+                    "tags": [t.name for t in cand.tags],
                     "similarity": round(float(score), 4),
                 }
             )

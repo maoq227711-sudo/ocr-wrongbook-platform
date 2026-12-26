@@ -24,8 +24,10 @@ from typing import Any, Callable
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.security import sign_file_url
 from app.core.tenant import get_user_tenant_id
 from app.mcp_server import (
     execute_mcp_diagnose_question,
@@ -34,6 +36,7 @@ from app.mcp_server import (
     execute_mcp_recall_due_reviews,
     execute_mcp_search_questions,
 )
+from app.models.question import WrongQuestion
 from app.models.user import User
 
 
@@ -576,6 +579,112 @@ def _extract_entities_from_tool_result(
     return updates
 
 
+def _collect_card_refs_from_tool(
+    tool_name: str,
+    parsed: dict[str, Any],
+    fallback_qid: int | None = None,
+) -> list[dict[str, Any]]:
+    """从单次工具返回中抽取命中的错题 ID 及相关性元信息，供多模态原题图文卡片统一回表签发。"""
+    refs: list[dict[str, Any]] = []
+    if tool_name == "search_wrong_questions":
+        for h in parsed.get("question_hits", []):
+            if h.get("question_id") is not None:
+                refs.append(
+                    {
+                        "question_id": int(h["question_id"]),
+                        "relation": "vector_hit",
+                        "score": h.get("score"),
+                    }
+                )
+    elif tool_name == "recall_due_reviews":
+        for it in parsed.get("recalled_items", []):
+            if it.get("question_id") is not None:
+                refs.append(
+                    {
+                        "question_id": int(it["question_id"]),
+                        "relation": "due_review",
+                        "is_due_now": bool(it.get("is_due_now")),
+                    }
+                )
+    elif tool_name == "find_similar_wrong_questions":
+        for s in parsed.get("similar_items", []):
+            if s.get("id") is not None:
+                refs.append(
+                    {
+                        "question_id": int(s["id"]),
+                        "relation": "similar_question",
+                        "similarity": s.get("similarity"),
+                    }
+                )
+    elif tool_name == "diagnose_question_knowledge":
+        if fallback_qid is not None:
+            refs.append({"question_id": int(fallback_qid), "relation": "diagnosed_source"})
+        for h in parsed.get("rag_references", {}).get("history_hits", []):
+            if h.get("question_id") is not None:
+                refs.append(
+                    {
+                        "question_id": int(h["question_id"]),
+                        "relation": "vector_hit",
+                        "score": h.get("score"),
+                    }
+                )
+    return refs
+
+
+def _hydrate_question_cards(
+    db: Session,
+    user: User,
+    card_refs: list[dict[str, Any]],
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """批量安全回表构建多模态错题卡片：强制校验归属防越权，实时签发新鲜 HMAC 原题图片 URL。"""
+    if not card_refs:
+        return []
+    ordered_meta: dict[int, dict[str, Any]] = {}
+    for ref in card_refs:
+        qid = int(ref["question_id"])
+        if qid not in ordered_meta:
+            ordered_meta[qid] = dict(ref)
+        if len(ordered_meta) >= limit:
+            break
+
+    qids = list(ordered_meta.keys())
+    stmt = select(WrongQuestion).where(WrongQuestion.id.in_(qids))
+    if user.role != "admin":
+        stmt = stmt.where(WrongQuestion.user_id == user.id)
+    rows = {q.id: q for q in db.scalars(stmt).all()}
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    cards: list[dict[str, Any]] = []
+    for qid in qids:
+        q = rows.get(qid)
+        if q is None:
+            continue
+        meta = ordered_meta[qid]
+        signed_img = sign_file_url(q.source_img_url)
+        cards.append(
+            {
+                "question_id": q.id,
+                "subject": q.subject,
+                "question_type": q.question_type,
+                "stem_text": q.stem_text,
+                "stem_preview": q.stem_text[:120],
+                "answer_text": q.answer_text,
+                "error_reason": q.error_reason,
+                "wrong_count": q.wrong_count,
+                "mastery_level": q.mastery_level,
+                "tags": [t.name for t in q.tags],
+                "source_img_url": signed_img,
+                "has_image": bool(signed_img),
+                "is_due_now": bool(meta.get("is_due_now")) if "is_due_now" in meta else (q.next_review_at <= now),
+                "score": meta.get("score"),
+                "similarity": meta.get("similarity"),
+                "relation": str(meta.get("relation") or "vector_hit"),
+            }
+        )
+    return cards
+
+
 def _render_grounded_answer(tool_name: str, parsed: dict[str, Any], used_memory: bool) -> tuple[str, list[dict[str, Any]]]:
     """将工具返回的真实数据库/RAG 数据综合为无幻觉、可溯源的中文回答。"""
     citations: list[dict[str, Any]] = []
@@ -586,11 +695,21 @@ def _render_grounded_answer(tool_name: str, parsed: dict[str, Any], used_memory:
         kb_hits = parsed.get("knowledge_hits", [])
         lines = [f"{prefix}已通过本地向量 RAG 检索完成（耗时 {parsed.get('retrieval_ms', 0)} ms）："]
         if q_hits:
-            lines.append(f"- 命中个人历史错题 {len(q_hits)} 道：")
+            img_cnt = sum(1 for h in q_hits if h.get("has_image") or h.get("source_img_url"))
+            img_note = f"，其中 {img_cnt} 道附带错题本高清原图，已在下方直接展开原题图片卡片" if img_cnt > 0 else ""
+            lines.append(f"- 命中个人历史错题 {len(q_hits)} 道{img_note}：")
             for idx, h in enumerate(q_hits[:3], start=1):
                 stem_show = str(h.get("stem_preview") or h.get("stem_text") or "")[:60]
-                lines.append(f"  {idx}. [ID={h['question_id']}][{h['subject']}] {stem_show}（相关度 {h['score']}）")
-                citations.append({"type": "wrong_question", "id": h["question_id"], "score": h["score"]})
+                img_tag = "[原图]" if (h.get("has_image") or h.get("source_img_url")) else ""
+                lines.append(f"  {idx}. [ID={h['question_id']}][{h['subject']}]{img_tag} {stem_show}（相关度 {h['score']}）")
+                citations.append(
+                    {
+                        "type": "wrong_question",
+                        "id": h["question_id"],
+                        "score": h["score"],
+                        "has_image": bool(h.get("has_image") or h.get("source_img_url")),
+                    }
+                )
         else:
             lines.append("- 当前个人错题库暂无高度匹配的历史错题。")
         if kb_hits:
@@ -603,11 +722,21 @@ def _render_grounded_answer(tool_name: str, parsed: dict[str, Any], used_memory:
     if tool_name == "recall_due_reviews":
         items = parsed.get("recalled_items", [])
         due_cnt = parsed.get("due_count", 0)
-        lines = [f"{prefix}按艾宾浩斯遗忘曲线为你召回 {len(items)} 道复习题（其中当前已到期 {due_cnt} 道）："]
+        img_cnt = sum(1 for it in items if it.get("has_image") or it.get("source_img_url"))
+        img_note = f"（含 {img_cnt} 道高清原题图，下方已同步展示原题卡片）" if img_cnt > 0 else ""
+        lines = [f"{prefix}按艾宾浩斯遗忘曲线为你召回 {len(items)} 道复习题（其中当前已到期 {due_cnt} 道）{img_note}："]
         for idx, it in enumerate(items[:5], start=1):
             tag_flag = "已到期" if it.get("is_due_now") else "即将到期"
-            lines.append(f"{idx}. [ID={it['question_id']}][{it['subject']}][{tag_flag}] {it['stem_text'][:65]}")
-            citations.append({"type": "due_review", "id": it["question_id"], "is_due": it.get("is_due_now")})
+            img_tag = "[原图]" if (it.get("has_image") or it.get("source_img_url")) else ""
+            lines.append(f"{idx}. [ID={it['question_id']}][{it['subject']}][{tag_flag}]{img_tag} {it['stem_text'][:65]}")
+            citations.append(
+                {
+                    "type": "due_review",
+                    "id": it["question_id"],
+                    "is_due": it.get("is_due_now"),
+                    "has_image": bool(it.get("has_image") or it.get("source_img_url")),
+                }
+            )
         if not items:
             lines.append("当前筛选范围内暂无待复习错题。")
         return "\n".join(lines), citations
@@ -631,8 +760,16 @@ def _render_grounded_answer(tool_name: str, parsed: dict[str, Any], used_memory:
         src_id = parsed.get("source_question_id")
         lines = [f"{prefix}已基于错题 ID={src_id}（{parsed.get('subject', '')}）通过 TF-IDF 召回 {len(sim)} 道举一反三同类题："]
         for idx, s in enumerate(sim, start=1):
-            lines.append(f"{idx}. [ID={s['id']}] {s['stem_text'][:65]}（相似度 {s['similarity']}）")
-            citations.append({"type": "similar_question", "id": s["id"], "similarity": s["similarity"]})
+            img_tag = "[原图]" if (s.get("has_image") or s.get("source_img_url")) else ""
+            lines.append(f"{idx}. [ID={s['id']}]{img_tag} {s['stem_text'][:65]}（相似度 {s['similarity']}）")
+            citations.append(
+                {
+                    "type": "similar_question",
+                    "id": s["id"],
+                    "similarity": s["similarity"],
+                    "has_image": bool(s.get("has_image") or s.get("source_img_url")),
+                }
+            )
         if not sim:
             lines.append("当前同科目错题库中暂未发现超过相似度阈值的同类错题。")
         return "\n".join(lines), citations
@@ -666,6 +803,7 @@ class WrongbookLangChainAgent:
         "你是轻量 OCR 错题平台的 AI 学习导师 Agent。"
         "回答用户关于错题检索、到期复习、考点诊断、同类题举一反三或学情统计的问题时，"
         "必须优先调用已注册的 LangChain 工具获取真实数据库与 RAG 数据，严禁编造不存在的错题 ID 或统计数字。"
+        "系统会自动把你调用工具命中的错题渲染为带原题裁剪图片的多模态卡片展示在前端，你只需聚焦清晰总结与解题思路，无需重复输出原始图片链接。"
     )
 
     def __init__(
@@ -705,6 +843,7 @@ class WrongbookLangChainAgent:
 
         steps: list[dict[str, Any]] = []
         citations: list[dict[str, Any]] = []
+        card_refs: list[dict[str, Any]] = []
         entity_updates: dict[str, Any] = {}
         used_memory = False
         actual_mode = "offline"
@@ -712,7 +851,7 @@ class WrongbookLangChainAgent:
         use_online = (mode == "online" and bool(api_key)) or (llm_override is not None)
         if use_online:
             actual_mode = "online"
-            answer, steps, citations, entity_updates = self._run_online_llm_loop(
+            answer, steps, citations, card_refs, entity_updates = self._run_online_llm_loop(
                 query=clean_q,
                 history=list(mem.messages),
                 summary_text=mem.summary_text,
@@ -756,8 +895,17 @@ class WrongbookLangChainAgent:
             if ok_flag:
                 entity_updates = _extract_entities_from_tool_result(tool_name, tool_args, parsed, mem.entities)
                 answer, citations = _render_grounded_answer(tool_name, parsed, used_memory)
+                diag_ref_qid: int | None = None
+                if tool_name == "diagnose_question_knowledge" and used_memory:
+                    prev_qids = list(mem.entities.get("last_question_ids") or [])
+                    if prev_qids:
+                        idx = min(_extract_ordinal_index(clean_q), len(prev_qids) - 1)
+                        diag_ref_qid = int(prev_qids[idx])
+                card_refs = _collect_card_refs_from_tool(tool_name, parsed, fallback_qid=diag_ref_qid)
             else:
                 answer = f"调用工具 `{tool_name}` 时遇到问题：{err_msg}"
+
+        question_cards = _hydrate_question_cards(db, user, card_refs)
 
         mem_snapshot = self.memory_store.append_turn(
             tenant_id=tenant_id,
@@ -777,6 +925,7 @@ class WrongbookLangChainAgent:
             "used_memory": used_memory,
             "steps": steps,
             "citations": citations,
+            "question_cards": question_cards,
             "memory_snapshot": mem_snapshot,
             "total_latency_ms": total_ms,
         }
@@ -794,7 +943,7 @@ class WrongbookLangChainAgent:
         model: str | None,
         llm_override: Any | None,
         max_steps: int,
-    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
         """联网模式：通过 ChatOpenAI.bind_tools() 驱动标准 LangChain 多步 ReAct 工具调用循环。"""
         if llm_override is not None:
             llm_with_tools = llm_override.bind_tools(lc_tools) if hasattr(llm_override, "bind_tools") else llm_override
@@ -820,6 +969,7 @@ class WrongbookLangChainAgent:
 
         steps: list[dict[str, Any]] = []
         citations: list[dict[str, Any]] = []
+        card_refs: list[dict[str, Any]] = []
         entity_updates: dict[str, Any] = {}
         final_answer = ""
 
@@ -853,6 +1003,7 @@ class WrongbookLangChainAgent:
                         )
                         _, step_cites = _render_grounded_answer(t_name, parsed, used_memory=False)
                         citations.extend(step_cites)
+                        card_refs.extend(_collect_card_refs_from_tool(t_name, parsed))
                     except Exception as exc:
                         ok_flag = False
                         err_msg = str(exc)
@@ -873,7 +1024,7 @@ class WrongbookLangChainAgent:
 
         if not final_answer:
             final_answer = "已完成工具检索与多步编排，请查看关联错题与溯源引用。"
-        return final_answer, steps, citations, entity_updates
+        return final_answer, steps, citations, card_refs, entity_updates
 
     def run_study_plan_workflow(
         self,
@@ -925,16 +1076,30 @@ class WrongbookLangChainAgent:
                 {
                     "question_id": item["question_id"],
                     "subject": item["subject"],
+                    "question_type": item.get("question_type", "calculation"),
+                    "stem_text": str(item.get("stem_text") or ""),
                     "stem_preview": str(item.get("stem_text") or "")[:90],
+                    "answer_text": str(item.get("answer_text") or ""),
+                    "source_img_url": item.get("source_img_url"),
+                    "has_image": bool(item.get("source_img_url")),
                     "is_due_now": bool(item.get("is_due_now")),
                     "wrong_count": int(item.get("wrong_count", 1)),
+                    "mastery_level": int(item.get("mastery_level", 1)),
+                    "tags": list(item.get("tags") or []),
                     "associated_knowledge": kps[:3],
                     "recommended_method": str(best.get("name") or "分步拆解法"),
                     "error_diagnosis": str(diag.get("error_diagnosis") or ""),
                     "estimated_minutes": 6 if int(item.get("wrong_count", 1)) >= 2 else 4,
                 }
             )
-            citations.append({"type": "workflow_question", "id": item["question_id"], "subject": item["subject"]})
+            citations.append(
+                {
+                    "type": "workflow_question",
+                    "id": item["question_id"],
+                    "subject": item["subject"],
+                    "has_image": bool(item.get("source_img_url")),
+                }
+            )
         s2_ms = round((time.perf_counter() - s2_t0) * 1000.0, 3)
         self.registry.record_execution("diagnose_question_knowledge", s2_ms, True)
         stages.append(

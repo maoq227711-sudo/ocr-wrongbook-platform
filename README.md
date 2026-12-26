@@ -4,8 +4,8 @@
 
 > **核心工程亮点**：
 > 1. **双模式可切换抽象架构（`APP_MODE=local | docker`）**：本地开发与答辩断网兜底默认使用 SQLite WAL + 进程内异步线程池 + 线程安全 LRU/TTL 缓存 + 本地存储（普通 8GB 内存纯 CPU 笔记本内存峰值仅 ~240 MB，双击桌面图标一键秒开）；生产与云服务器环境通过环境变量一键切换至 **PostgreSQL + Redis + Celery + MinIO** 全栈容器编排。
-> 2. **企业级并发优化、多租户隔离、本地向量 RAG、标准 MCP 协议与 LangChain 全栈 Agent 工作台**：内置 Cache-Aside 读写加速、OCR SHA-256 内容指纹缓存（**55.6× 加速**）、多租户逻辑隔离与配额、本地 L2 归一化向量 RAG 索引（P95 **0.55 ms**）、**标准 MCP Server（官方 SDK v2，stdio + JWT HTTP JSON-RPC 双模）**、**LangChain Core 全栈 Agent 工作台（前端 `/agent` 交互页 + 动态工具注册中心 + 多租户 Context Window Token 预算自动摘要压缩 + 三阶段复习规划 Workflow + 10 用例 100% 达标自动化评测）**、静态资源 GZip + Immutable 边缘缓存、滑动窗口限流（HTTP 429）、异步队列背压（HTTP 503）、全链路 Trace-ID 实时监控台（`/metrics`）、GitHub Actions CI/CD、SAST 静态安全扫描（78 源文件 0 漏洞）与 **29 项全量自动化回归测试**。
-> 3. **架构技术决策记录（ADR）**：详见 [docs/adr/README.md](./docs/adr/README.md)（含双模式架构、本地轻量向量 RAG、MCP 双模与防越权、LangChain Agent 记忆与评测、Context Window 预算与复习 Workflow **5 篇标准 ADR 文档**）。
+> 2. **企业级并发优化、多租户隔离、本地向量 RAG、标准 MCP 协议与多模态 LangChain 全栈 Agent 工作台**：内置 Cache-Aside 读写加速、OCR SHA-256 内容指纹缓存（**55.6× 加速**）、多租户逻辑隔离与配额、本地 L2 归一化向量 RAG 索引（P95 **0.55 ms**）、**标准 MCP Server（官方 SDK v2，stdio + JWT HTTP JSON-RPC 双模）**、**LangChain Core 多模态全栈 Agent 工作台（前端 `/agent` 交互页支持离线零 Key / 自备 API Key 在线双模切换 + HMAC 签名高清原题图文卡片召回 + 新增/补传错题原图实时同步 + 动态工具注册中心 + 多租户 Context Window Token 预算自动摘要压缩 + 三阶段图文复习规划 Workflow + 10 用例 100% 达标自动化评测）**、静态资源 GZip + Immutable 边缘缓存、滑动窗口限流（HTTP 429）、异步队列背压（HTTP 503）、全链路 Trace-ID 实时监控台（`/metrics`）、GitHub Actions CI/CD、SAST 静态安全扫描（78 源文件 0 漏洞）与 **30 项全量自动化回归测试**。
+> 3. **架构技术决策记录（ADR）**：详见 [docs/adr/README.md](./docs/adr/README.md)（含双模式架构、本地轻量向量 RAG、MCP 双模与防越权、LangChain Agent 记忆与评测、Context Window 预算与复习 Workflow、多模态原题卡片与双模工作台 **6 篇标准 ADR 文档**）。
 
 ---
 
@@ -83,7 +83,7 @@ sequenceDiagram
 | **架构层** | **关键技术选型** |
 | :--- | :--- |
 | **前端工作台** | React 18、Vite 6、TypeScript 5、Ant Design 5、Tailwind CSS 3、Konva (`react-konva`)、KaTeX、ECharts 5、Zustand、原生 Fetch SSE 流式渲染 |
-| **后端与高并发** | Python 3.13、FastAPI（43 个 REST/SSE/MCP/Agent/Workflow 接口）、SQLAlchemy 2.0、Alembic、Cache-Aside 双模式缓存（Local LRU+TTL / Redis）、滑动窗口限流、全链路观测中间件、标准 MCP Server（官方 SDK v2）、LangChain Core Agent 与工作流编排 |
+| **后端与高并发** | Python 3.13、FastAPI（44 个 REST/SSE/MCP/Agent/Workflow 接口）、SQLAlchemy 2.0、Alembic、Cache-Aside 双模式缓存（Local LRU+TTL / Redis）、滑动窗口限流、全链路观测中间件、标准 MCP Server（官方 SDK v2）、LangChain Core 多模态 Agent 与工作流编排 |
 | **安全防御** | PyJWT、bcrypt（72B UTF-8 守卫）、RBAC 权限隔离、HMAC-SHA256 短时效文件签名、防 IDOR 越权、PDF 防内联 XSS (`nosniff` + `attachment`) |
 | **轻量 OCR 与 AI** | OpenCV（去红批/去阴影/纠偏/墨迹投影自动切题）、RapidOCR ONNX（13.07 MB）、SHA-256 OCR 指纹缓存、pypdfium2、6 学科 39 类离线规则库 + OpenAI 兼容多模态看图解题与 SSE 追问 |
 | **业务核心算法** | jieba + scikit-learn TF-IDF 余弦相似度查重与举一反三推荐、艾宾浩斯遗忘曲线调度、ReportLab 中文 PDF + python-docx |

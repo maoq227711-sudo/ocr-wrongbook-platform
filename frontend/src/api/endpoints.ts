@@ -173,6 +173,16 @@ export const questionApi = {
   ) => unwrap<WrongQuestion>(http.put(`/questions/${questionId}`, payload)),
   incrementWrong: (questionId: number, payload: { error_reason?: ErrorReason; note_text?: string }) =>
     unwrap<WrongQuestion>(http.post(`/questions/${questionId}/increment-wrong`, payload)),
+  uploadImage: (questionId: number, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return unwrap<WrongQuestion>(
+      http.post(`/questions/${questionId}/image`, form, {
+        headers: { "Content-Type": "multipart/form-data" },
+        timeout: 60000,
+      })
+    );
+  },
   remove: (questionId: number) => unwrap<{ deleted_id: number }>(http.delete(`/questions/${questionId}`)),
 };
 

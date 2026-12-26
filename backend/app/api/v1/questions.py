@@ -1,14 +1,18 @@
 """错题归集、多维检索、TF-IDF 查重、累加错次与 AI 诊断路由（/api/v1/questions）。"""
 
+import io
 from datetime import datetime, timedelta
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
+from PIL import Image
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.rate_limit import enforce_rate_limit
-from app.core.response import BusinessException, ERR_NOT_FOUND, ERR_VALIDATION, ok
+from app.core.response import BusinessException, ERR_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE, ERR_VALIDATION, ok
 from app.core.security import assert_owner_or_admin, get_current_user, sign_file_url
 from app.core.tenant import get_user_tenant_id
 from app.infra.cache import invalidate_user_analytics_cache
@@ -472,6 +476,68 @@ def update_question(
     db.refresh(question)
     invalidate_user_analytics_cache(question.user_id)
     return ok(_serialize_question(question), message="错题更新成功")
+
+
+_ALLOWED_QUESTION_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+@router.post("/{question_id}/image", summary="上传或更新单道错题的高清原题图片")
+def upload_question_image(
+    question_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """为错题补充或替换原题裁剪图片（严格归属校验 + 尺寸流式限流 + PIL 安全转码 PNG）。"""
+    question = db.get(WrongQuestion, question_id)
+    if question is None:
+        raise BusinessException("错题不存在", code=ERR_NOT_FOUND, http_status=404)
+    assert_owner_or_admin(question.user_id, current_user)
+
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in _ALLOWED_QUESTION_IMG_EXTS:
+        raise BusinessException("仅支持 JPG / PNG / WEBP / BMP 格式原题图片", code=ERR_VALIDATION, http_status=400)
+
+    max_bytes = max(1, get_settings().MAX_UPLOAD_MB) * 1024 * 1024
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = file.file.read(512 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise BusinessException(
+                f"图片大小超过上限（最大 {max_bytes // (1024 * 1024)} MB）",
+                code=ERR_PAYLOAD_TOO_LARGE,
+                http_status=413,
+            )
+        chunks.append(chunk)
+    raw_bytes = b"".join(chunks)
+    if not raw_bytes:
+        raise BusinessException("上传的图片文件内容为空", code=ERR_VALIDATION, http_status=400)
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            max_side = 2400
+            if max(w, h) > max_side:
+                scale = max_side / float(max(w, h))
+                rgb = rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+    except Exception as exc:
+        raise BusinessException("图片文件损坏或格式不受支持", code=ERR_VALIDATION, http_status=400) from exc
+
+    _, img_url = get_storage().save_bytes("crops", png_bytes, ext=".png")
+    question.source_img_url = img_url
+    question.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(question)
+    invalidate_user_analytics_cache(question.user_id)
+    return ok(_serialize_question(question), message="错题原题图片已保存，AI 检索与复习将实时同步展示")
 
 
 @router.post("/{question_id}/increment-wrong", summary="合并相似错题：累加错次并重置复习计划")
