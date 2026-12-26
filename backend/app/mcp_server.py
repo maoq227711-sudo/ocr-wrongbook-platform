@@ -1,7 +1,7 @@
 """轻量 OCR 错题平台标准 MCP Server（基于官方 MCP Python SDK v2，支持 stdio / streamable-http）。
 
 设计原则：
-1. 严格复用核心业务服务（本地向量 RAG、艾宾浩斯复习召回、39 类知识规则诊断、TF-IDF 相似题与学情看板）；
+1. 严格复用核心业务服务（本地向量 RAG、艾宾浩斯复习召回、113 类知识规则诊断、TF-IDF 相似题与学情看板）；
 2. stdio 传输严格保持 stdout 纯净仅输出 JSON-RPC 2.0 协议帧，日志全部定向至 stderr；
 3. 提供纯业务执行函数供 FastAPI JWT 鉴权 HTTP MCP 路由复用，做到单源真值与防越权隔离。
 
@@ -35,7 +35,13 @@ from app.models.user import User  # noqa: E402
 from app.services.ai_helper import suggest_question_diagnosis  # noqa: E402
 from app.services.analytics_service import get_personal_overview  # noqa: E402
 from app.services.dedup_service import find_similar_questions  # noqa: E402
-from app.services.knowledge_rules import OFFLINE_KNOWLEDGE_RULES  # noqa: E402
+from app.services.knowledge_rules import (  # noqa: E402
+    OFFLINE_KNOWLEDGE_RULES,
+    get_covered_subjects,
+    get_rule_count,
+    get_subject_aliases,
+    normalize_subject_name,
+)
 from app.services.review_service import EBBINGHAUS_STAGES_DAYS  # noqa: E402
 from app.services.vector_index import local_vector_index  # noqa: E402
 
@@ -63,14 +69,13 @@ def execute_mcp_search_questions(
     subject: str = "",
     top_k: int = 5,
 ) -> dict[str, Any]:
-    """MCP 工具 1：基于本地 L2 归一化向量索引联合检索错题库与 39 类知识规则库。"""
+    """MCP 工具 1：基于本地 L2 归一化向量索引联合检索错题库与离线知识规则库。"""
     clean_q = (query or "").strip()
     if not clean_q:
         raise ValueError("检索关键词 query 不能为空")
     safe_k = max(1, min(int(top_k), 10))
     subj = subject.strip() or None
 
-    kb_hits, kb_ms = local_vector_index.search_knowledge_rules(query=clean_q, subject=subj, top_k=min(safe_k, 5))
     q_hits, q_ms = local_vector_index.search_user_questions(
         db=db,
         user_id=user.id,
@@ -78,6 +83,21 @@ def execute_mcp_search_questions(
         subject=subj,
         top_k=safe_k,
     )
+    if local_vector_index.is_pure_browse_query(clean_q, subject=subj):
+        kb_hits, kb_ms = [], 0.0
+    else:
+        kb_subj = subj
+        if kb_subj is None and q_hits:
+            hit_subjects = {
+                normalize_subject_name(h.get("subject"))
+                for h in q_hits
+                if normalize_subject_name(h.get("subject"))
+            }
+            if len(hit_subjects) == 1:
+                kb_subj = next(iter(hit_subjects))
+        kb_hits, kb_ms = local_vector_index.search_knowledge_rules(
+            query=clean_q, subject=kb_subj, top_k=min(safe_k, 5)
+        )
     return {
         "user": user.username,
         "tenant_id": get_user_tenant_id(user),
@@ -101,7 +121,7 @@ def execute_mcp_recall_due_reviews(
     stmt = select(WrongQuestion).where(WrongQuestion.user_id == user.id)
     subj = subject.strip()
     if subj:
-        stmt = stmt.where(WrongQuestion.subject == subj)
+        stmt = stmt.where(WrongQuestion.subject.in_(get_subject_aliases(subj)))
 
     due_rows = list(
         db.scalars(
@@ -157,13 +177,15 @@ def execute_mcp_diagnose_question(
     subject: str,
     stem_text: str,
 ) -> dict[str, Any]:
-    """MCP 工具 3：调用 39 类离线知识规则库 + 本地向量 RAG 对错题进行 5 维考点与最优解法诊断。"""
+    """MCP 工具 3：调用离线知识规则库 + 本地向量 RAG 对错题进行 5 维考点与最优解法诊断。"""
     clean_subj = (subject or "").strip() or "高等数学"
     clean_stem = (stem_text or "").strip()
     if not clean_stem:
         raise ValueError("题干 stem_text 不能为空")
 
-    tags = list(db.scalars(select(KnowledgeTag).where(KnowledgeTag.subject == clean_subj)).all())
+    tags = list(
+        db.scalars(select(KnowledgeTag).where(KnowledgeTag.subject.in_(get_subject_aliases(clean_subj)))).all()
+    )
     tag_dicts = [{"id": t.id, "name": t.name} for t in tags]
 
     diag = suggest_question_diagnosis(
@@ -174,7 +196,12 @@ def execute_mcp_diagnose_question(
     )
     kb_hits, kb_ms = local_vector_index.search_knowledge_rules(query=clean_stem, subject=clean_subj, top_k=3)
     hist_hits, hist_ms = local_vector_index.search_user_questions(
-        db=db, user_id=user.id, query=clean_stem, subject=clean_subj, top_k=2
+        db=db,
+        user_id=user.id,
+        query=clean_stem,
+        subject=clean_subj,
+        top_k=2,
+        enable_intent_routing=False,
     )
     diag["rag_references"] = {
         "retrieval_ms": round(kb_ms + hist_ms, 3),
@@ -224,7 +251,7 @@ def execute_mcp_learning_overview(
 
 
 def build_knowledge_rules_summary() -> dict[str, Any]:
-    """MCP Resource：生成 6 学科 39 类知识规则摘要目录。"""
+    """MCP Resource：生成 8 学科全量知识规则摘要目录。"""
     by_subject: dict[str, list[dict[str, Any]]] = {}
     for r in OFFLINE_KNOWLEDGE_RULES:
         by_subject.setdefault(r.subject, []).append(
@@ -267,18 +294,20 @@ def build_tutor_prompt_text(subject: str, stem_text: str) -> str:
 
 # ==================== 注册官方 MCP SDK v2 Server 实例 ====================
 
+_KB_RULE_COUNT = get_rule_count()
+
 mcp_server = MCPServer(
     name="ocr-wrongbook-mcp",
     instructions=(
         "轻量 OCR 试卷识别与错题归集平台标准 MCP 服务：提供错题本地向量语义检索、"
-        "艾宾浩斯到期错题召回、39 类考点解法诊断、TF-IDF 同类题串联与学情概览只读工具。"
+        f"艾宾浩斯到期错题召回、{_KB_RULE_COUNT} 类考点解法诊断、TF-IDF 同类题串联与学情概览只读工具。"
     ),
 )
 
 
 @mcp_server.tool(
     name="search_wrong_questions",
-    description="基于本地 L2 归一化向量索引语义检索用户错题库与 39 类知识规则库（亚毫秒级 RAG 召回）",
+    description=f"基于本地 L2 归一化向量索引语义检索用户错题库与 {_KB_RULE_COUNT} 类知识规则库（亚毫秒级 RAG 召回）",
 )
 def tool_search_wrong_questions(query: str, subject: str = "", top_k: int = 5) -> str:
     """检索语义最接近的历史错题与考点规则。"""
@@ -302,7 +331,7 @@ def tool_recall_due_reviews(subject: str = "", limit: int = 5) -> str:
 
 @mcp_server.tool(
     name="diagnose_question_knowledge",
-    description="结合 39 类离线知识规则库与本地向量 RAG，对题目进行联想知识点、多解法与最优路径 5 维诊断",
+    description=f"结合 {_KB_RULE_COUNT} 类离线知识规则库与本地向量 RAG，对题目进行联想知识点、多解法与最优路径 5 维诊断",
 )
 def tool_diagnose_question_knowledge(subject: str, stem_text: str) -> str:
     """返回结构化 5 维解题诊断与 RAG 引用源。"""
@@ -339,7 +368,7 @@ def tool_get_learning_overview(days: int = 30) -> str:
 @mcp_server.resource(
     "wrongbook://knowledge-rules/summary",
     name="knowledge_rules_summary",
-    description="平台内置 6 大学科 39 类高频题型考点-解法知识规则目录",
+    description=f"平台内置 {len(get_covered_subjects())} 大学科 {_KB_RULE_COUNT} 类高频题型考点-解法知识规则目录",
     mime_type="application/json",
 )
 def resource_knowledge_rules_summary() -> str:

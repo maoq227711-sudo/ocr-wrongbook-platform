@@ -314,7 +314,7 @@ export const MetricsPage: React.FC = () => {
               <div className="rounded-lg bg-indigo-50 p-2">
                 <div className="text-slate-500">索引知识文档</div>
                 <div className="text-base font-bold text-indigo-700">
-                  {metrics?.vector_index?.indexed_kb_docs ?? 39} 类
+                  {metrics?.vector_index?.indexed_kb_docs ?? 113} 类
                 </div>
               </div>
               <div className="rounded-lg bg-cyan-50 p-2">

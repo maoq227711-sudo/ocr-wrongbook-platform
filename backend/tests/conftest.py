@@ -25,6 +25,7 @@ os.environ["LOCAL_STORAGE_DIR"] = str(_TEST_STORAGE_DIR)
 os.environ["JWT_SECRET_KEY"] = "pytest-isolated-secret-key-for-testing-2026"
 
 from app.core.config import get_settings  # noqa: E402
+from app.core.rate_limit import rate_limiter  # noqa: E402
 from app.infra.database import Base, engine  # noqa: E402
 from app.infra.storage import get_storage  # noqa: E402
 from app.main import create_app  # noqa: E402
@@ -40,6 +41,14 @@ def setup_test_database() -> Generator[None, None, None]:
     Base.metadata.create_all(bind=engine)
     yield
     engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter() -> Generator[None, None, None]:
+    """每个测试用例前后清空全局滑动窗口限流桶，避免累计注册撞破 30/60s 阈值。"""
+    rate_limiter.reset()
+    yield
+    rate_limiter.reset()
 
 
 @pytest.fixture(scope="session")
@@ -66,7 +75,8 @@ def register_and_login(
     }
     if role == "teacher":
         payload["invite_code"] = "TEACHER-2026"
-    client.post("/api/v1/auth/register", json=payload)
+    reg_resp = client.post("/api/v1/auth/register", json=payload)
+    assert reg_resp.status_code in (200, 409), f"注册异常 ({reg_resp.status_code}): {reg_resp.text}"
     resp = client.post(
         "/api/v1/auth/login",
         json={"username": username, "password": password},

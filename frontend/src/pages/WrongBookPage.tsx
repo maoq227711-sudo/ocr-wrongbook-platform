@@ -39,6 +39,7 @@ import {
   SplitCellsOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
+import { isHandledApiError } from "../api/client";
 import { questionApi, tagApi } from "../api/endpoints";
 import { AiAssistantModal } from "../components/AiAssistantModal";
 import { MarkdownKatex } from "../components/MarkdownKatex";
@@ -180,12 +181,23 @@ export const WrongBookPage: React.FC = () => {
   };
 
   const handleDelete = async (id: number) => {
-    await questionApi.remove(id);
+    try {
+      await questionApi.remove(id);
+    } catch (err) {
+      if (!isHandledApiError(err)) {
+        message.error(err instanceof Error ? err.message : "删除错题失败");
+      }
+      return;
+    }
     removeItem(id);
     message.success("已删除错题");
     const nextPage = items.length === 1 && page > 1 ? page - 1 : page;
     setPage(nextPage);
-    await loadQuestions(nextPage);
+    try {
+      await loadQuestions(nextPage);
+    } catch {
+      message.warning("错题已删除，但列表刷新失败，请手动刷新");
+    }
   };
 
   const handleManualCreate = async () => {

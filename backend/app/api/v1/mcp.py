@@ -27,14 +27,22 @@ from app.mcp_server import (
     execute_mcp_recall_due_reviews,
     execute_mcp_search_questions,
 )
+from app.services.knowledge_rules import (
+    OFFLINE_KNOWLEDGE_RULES,
+    get_covered_subjects,
+    get_rule_count,
+)
 from app.models.user import User
 
 router = APIRouter(prefix="/mcp", tags=["MCP 协议服务"])
 
+_RULE_COUNT = get_rule_count()
+_SUBJECT_COUNT = len(get_covered_subjects())
+
 MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "search_wrong_questions",
-        "description": "基于本地 L2 归一化向量索引语义检索当前用户错题库与 39 类知识规则库（亚毫秒级 RAG 召回）",
+        "description": f"基于本地 L2 归一化向量索引语义检索当前用户错题库与 {_RULE_COUNT} 类知识规则库（亚毫秒级 RAG 召回）",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -58,7 +66,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "diagnose_question_knowledge",
-        "description": "结合 39 类离线知识规则库与本地向量 RAG，对题目进行 5 维考点与最优解法诊断",
+        "description": f"结合 {_RULE_COUNT} 类离线知识规则库与本地向量 RAG，对题目进行 5 维考点与最优解法诊断",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -96,7 +104,7 @@ MCP_RESOURCES_SCHEMA: list[dict[str, Any]] = [
     {
         "uri": "wrongbook://knowledge-rules/summary",
         "name": "knowledge_rules_summary",
-        "description": "平台内置 6 大学科 39 类高频题型考点-解法知识规则目录",
+        "description": f"平台内置 {_SUBJECT_COUNT} 大学科 {_RULE_COUNT} 类高频题型考点-解法知识规则目录",
         "mimeType": "application/json",
     },
     {

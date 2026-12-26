@@ -1,11 +1,11 @@
 # 轻量 OCR 试卷识别与错题归集平台
 
-面向个人备考与课程教学场景的 **AI 全栈轻量级错题辅助平台**。系统以本地可离线部署的轻量 OCR 引擎（RapidOCR / ONNX Runtime）为核心，完整打通 **「试卷/多页 PDF 上传 → OpenCV 去红批去阴影纠偏 → 智能整页自动按题切分 & Konva 手动微调 → 异步队列识别（含 SHA-256 指纹加速）与逐题图文校对 → 原图卡片式错题本 + 双模式 AI 导师（39 类离线知识库 / 多模态看图解题 + SSE 流式多轮追问） → TF-IDF 查重与同类题串联 → 艾宾浩斯遗忘曲线复习 → A4 PDF/Word 组卷导出 → ECharts 学情看板 & 实时高并发监控台」** 全链路学习闭环。
+面向个人备考与课程教学场景的 **AI 全栈轻量级错题辅助平台**。系统以本地可离线部署的轻量 OCR 引擎（RapidOCR / ONNX Runtime）为核心，完整打通 **「试卷/多页 PDF 上传 → OpenCV 去红批去阴影纠偏 → 智能整页自动按题切分 & Konva 手动微调 → 异步队列识别（含 SHA-256 指纹加速）与逐题图文校对 → 原图卡片式错题本 + 双模式 AI 导师（8 学科 113 类离线知识库 / 多模态看图解题 + SSE 流式多轮追问） → TF-IDF 查重与同类题串联 → 艾宾浩斯遗忘曲线复习 → A4 PDF/Word 组卷导出 → ECharts 学情看板 & 实时高并发监控台」** 全链路学习闭环。
 
 > **核心工程亮点**：
 > 1. **双模式可切换抽象架构（`APP_MODE=local | docker`）**：本地开发与答辩断网兜底默认使用 SQLite WAL + 进程内异步线程池 + 线程安全 LRU/TTL 缓存 + 本地存储（普通 8GB 内存纯 CPU 笔记本内存峰值仅 ~240 MB，双击桌面图标一键秒开）；生产与云服务器环境通过环境变量一键切换至 **PostgreSQL + Redis + Celery + MinIO** 全栈容器编排。
-> 2. **企业级并发优化、多租户隔离、本地向量 RAG、标准 MCP 协议与多模态 LangChain 全栈 Agent 工作台**：内置 Cache-Aside 读写加速、OCR SHA-256 内容指纹缓存（**55.6× 加速**）、多租户逻辑隔离与配额、本地 L2 归一化向量 RAG 索引（P95 **0.55 ms**）、**标准 MCP Server（官方 SDK v2，stdio + JWT HTTP JSON-RPC 双模）**、**LangChain Core 多模态全栈 Agent 工作台（前端 `/agent` 交互页支持离线零 Key / 自备 API Key 在线双模切换 + HMAC 签名高清原题图文卡片召回 + 新增/补传错题原图实时同步 + 动态工具注册中心 + 多租户 Context Window Token 预算自动摘要压缩 + 三阶段图文复习规划 Workflow + 10 用例 100% 达标自动化评测）**、静态资源 GZip + Immutable 边缘缓存、滑动窗口限流（HTTP 429）、异步队列背压（HTTP 503）、全链路 Trace-ID 实时监控台（`/metrics`）、GitHub Actions CI/CD、SAST 静态安全扫描（78 源文件 0 漏洞）与 **30 项全量自动化回归测试**。
-> 3. **架构技术决策记录（ADR）**：详见 [docs/adr/README.md](./docs/adr/README.md)（含双模式架构、本地轻量向量 RAG、MCP 双模与防越权、LangChain Agent 记忆与评测、Context Window 预算与复习 Workflow、多模态原题卡片与双模工作台 **6 篇标准 ADR 文档**）。
+> 2. **企业级并发优化、多租户隔离、本地向量 RAG、标准 MCP 协议与多模态 LangChain 全栈 Agent 工作台**：内置 Cache-Aside 读写加速、OCR SHA-256 内容指纹缓存（**55.6× 加速**）、多租户逻辑隔离与配额、本地 L2 归一化向量 RAG 索引（同科硬隔离、P95 **< 2 ms**）、**标准 MCP Server（官方 SDK v2，stdio + JWT HTTP JSON-RPC 双模）**、**LangChain Core 多模态全栈 Agent 工作台（`/agent` 交互页支持离线零 Key / 自备 API Key 在线双模切换 + 离线问候/闲聊路由与中文单复数精准数量解析 + 零前置纯文本 HMAC 签名高清原题图文卡片直出 + 卡片一键加入组卷篮 + 按用户隔离会话持久化 + 四层联动硬删除与单调序号作用域记忆墓碑 + 动态工具注册中心 + Context Window Token 预算自动摘要压缩 + 三阶段图文复习规划 Workflow + 10 用例 100% 达标自动化评测）**、静态资源 GZip + Immutable 边缘缓存、滑动窗口限流（HTTP 429）、异步队列背压（HTTP 503）、全链路 Trace-ID 实时监控台（`/metrics`）、GitHub Actions CI/CD、SAST 静态安全扫描（80 源文件 0 漏洞）与 **46 项全量自动化回归测试**。
+> 3. **架构技术决策记录（ADR）**：详见 [docs/adr/README.md](./docs/adr/README.md)（含双模式架构、本地轻量向量 RAG、MCP 双模与防越权、LangChain Agent 记忆与评测、Context Window 预算与复习 Workflow、多模态原题卡片与双模工作台、零前置卡片直出与四层联动硬删除 **7 篇标准 ADR 文档**）。
 
 ---
 
@@ -85,7 +85,7 @@ sequenceDiagram
 | **前端工作台** | React 18、Vite 6、TypeScript 5、Ant Design 5、Tailwind CSS 3、Konva (`react-konva`)、KaTeX、ECharts 5、Zustand、原生 Fetch SSE 流式渲染 |
 | **后端与高并发** | Python 3.13、FastAPI（44 个 REST/SSE/MCP/Agent/Workflow 接口）、SQLAlchemy 2.0、Alembic、Cache-Aside 双模式缓存（Local LRU+TTL / Redis）、滑动窗口限流、全链路观测中间件、标准 MCP Server（官方 SDK v2）、LangChain Core 多模态 Agent 与工作流编排 |
 | **安全防御** | PyJWT、bcrypt（72B UTF-8 守卫）、RBAC 权限隔离、HMAC-SHA256 短时效文件签名、防 IDOR 越权、PDF 防内联 XSS (`nosniff` + `attachment`) |
-| **轻量 OCR 与 AI** | OpenCV（去红批/去阴影/纠偏/墨迹投影自动切题）、RapidOCR ONNX（13.07 MB）、SHA-256 OCR 指纹缓存、pypdfium2、6 学科 39 类离线规则库 + OpenAI 兼容多模态看图解题与 SSE 追问 |
+| **轻量 OCR 与 AI** | OpenCV（去红批/去阴影/纠偏/墨迹投影自动切题）、RapidOCR ONNX（13.07 MB）、SHA-256 OCR 指纹缓存、pypdfium2、8 学科 113 类离线规则库（同科硬隔离）+ OpenAI 兼容多模态看图解题与 SSE 追问 |
 | **业务核心算法** | jieba + scikit-learn TF-IDF 余弦相似度查重与举一反三推荐、艾宾浩斯遗忘曲线调度、ReportLab 中文 PDF + python-docx |
 | **部署与运维** | 单端口全栈托管 + Windows 桌面快捷方式（`scripts/launch-app.ps1`）、Docker Compose 5 容器编排（PostgreSQL / Redis / MinIO / Backend+Worker / Nginx） |
 
@@ -149,7 +149,7 @@ docker compose up -d --build
 
 ### 方式三：标准 MCP（Model Context Protocol）协议接入外部 AI Agent
 
-本项目基于官方 **MCP Python SDK v2 (`mcp>=2.0.0`)** 将错题向量检索、艾宾浩斯到期错题召回、39 类考点诊断、相似题推荐与学情概览封装为标准 MCP 服务，同时支持 **本地 `stdio` 模式**（[backend/app/mcp_server.py](./backend/app/mcp_server.py)）与 **JWT 鉴权远程 HTTP JSON-RPC 2.0 模式**（`POST /api/v1/mcp/rpc`）：
+本项目基于官方 **MCP Python SDK v2 (`mcp>=2.0.0`)** 将错题向量检索、艾宾浩斯到期错题召回、113 类考点诊断、相似题推荐与学情概览封装为标准 MCP 服务，同时支持 **本地 `stdio` 模式**（[backend/app/mcp_server.py](./backend/app/mcp_server.py)）与 **JWT 鉴权远程 HTTP JSON-RPC 2.0 模式**（`POST /api/v1/mcp/rpc`）：
 
 - **暴露能力**：5 个 Tools（`search_wrong_questions` / `recall_due_reviews` / `diagnose_question_knowledge` / `find_similar_wrong_questions` / `get_learning_overview`）+ 2 个 Resources + 1 个 Prompt；
 - **Host 接入配置样例**：见 [mcp_config.example.json](./mcp_config.example.json)（可直接配置到 Claude Desktop / Cursor / Antigravity）；
@@ -176,11 +176,11 @@ backend\.venv\Scripts\python.exe benchmarks\eval_agent.py
 ## 六、自动化测试验证
 
 ```powershell
-# 1. 运行后端全量自动化测试（29 项：鉴权 RBAC、6 项安全回归、5 场景 OCR、全页切题、缓存一致性、429 限流、SSE 流式追问、MCP 双模联调、LangChain Agent 注册/记忆/Context Window 压缩/三阶段 Workflow/评测与防越权、导出）
+# 1. 运行后端全量自动化测试（46 项：鉴权 RBAC、6 项安全回归、5 场景 OCR、全页切题、缓存一致性、429 限流、SSE 流式追问、MCP 双模联调、LangChain Agent 路由/数量解析/跨科硬隔离/113 类规则库/四层硬删除/记忆压缩/三阶段 Workflow/评测与防越权、导出）
 cd backend
 .\.venv\Scripts\pytest.exe -v
 
-# 2. 运行 SAST 静态安全扫描门禁（78 个前后端源文件 0 高危/0 中危）
+# 2. 运行 SAST 静态安全扫描门禁（80 个前后端源文件 0 高危/0 中危）
 cd ..
 backend\.venv\Scripts\python.exe scripts\security_scan.py
 

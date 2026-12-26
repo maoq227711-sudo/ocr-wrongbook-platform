@@ -1,4 +1,4 @@
-"""双模式 AI 错题助教服务：离线 39 类结构化考点-解法规则引擎 + BYOK 自定义 API Key（支持多模态看图解题）。"""
+"""双模式 AI 错题助教服务：离线 113 类结构化考点-解法规则引擎 + BYOK 自定义 API Key（支持多模态看图解题）。"""
 
 import base64
 import json
@@ -13,7 +13,9 @@ from app.core.config import get_settings
 from app.services.knowledge_rules import (
     KnowledgeMethodRule,
     OFFLINE_KNOWLEDGE_RULES,
+    get_covered_subjects,
     get_rule_count,
+    normalize_subject_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -77,12 +79,13 @@ def _match_tag_ids(
 
 
 def _score_offline_rule(rule: KnowledgeMethodRule, subject: str, stem_text: str) -> float:
-    """对离线知识库中单条规则计算加权匹配分（学科加权 + 强正则 + 关键词命中）。"""
+    """对离线知识库中单条规则计算加权匹配分（学科规范化匹配 + 强正则 + 关键词命中）。"""
     low_stem = stem_text.lower()
+    canonical_subj = normalize_subject_name(subject)
     score = 0.0
 
-    # 学科匹配加成（允许跨学科命中，但优先同学科规则）
-    if subject and rule.subject == subject.strip():
+    # 学科匹配加成
+    if canonical_subj and rule.subject == canonical_subj:
         score += 1.5
 
     for pat in rule.strong_patterns:
@@ -109,9 +112,19 @@ def _run_offline_rule_engine(
     stem_text: str,
     available_tags: list[dict],
 ) -> dict:
-    """运行离线结构化「考点—解法—最优策略」推理引擎（断网 100% 可用）。"""
+    """运行离线结构化「考点—解法—最优策略」推理引擎（同科硬隔离，断网 100% 可用）。"""
+    canonical_subj = normalize_subject_name(subject)
+    display_subj = canonical_subj or (subject or "").strip() or "综合学科"
+    covered_subjects = get_covered_subjects()
+    # 目标学科在规则库覆盖范围内时执行严格同学科过滤，杜绝高数错配大学物理/英语
+    candidate_rules = (
+        [r for r in OFFLINE_KNOWLEDGE_RULES if r.subject == canonical_subj]
+        if canonical_subj and canonical_subj in covered_subjects
+        else OFFLINE_KNOWLEDGE_RULES
+    )
+
     ranked = sorted(
-        ((_score_offline_rule(r, subject, stem_text), r) for r in OFFLINE_KNOWLEDGE_RULES),
+        ((_score_offline_rule(r, canonical_subj, stem_text), r) for r in candidate_rules),
         key=lambda item: item[0],
         reverse=True,
     )
@@ -151,39 +164,45 @@ def _run_offline_rule_engine(
             "kb_total_rules": get_rule_count(),
         }
 
-    # 未命中具体细分规则时，按学科返回通用学习方法论兜底
+    # 未命中具体细分规则时，诚实说明离线规则库边界并引导补充关键词或切换视觉大模型看图推导
+    total_rules = get_rule_count()
     tag_ids = _match_tag_ids(available_tags, stem_text, [])
-    fallback_knowledge = [f"{subject} 核心概念与定义辨析", "已知条件向目标结论转化", "边界与特例检验"]
+    fallback_knowledge = [f"{display_subj}（离线 {total_rules} 类题型规则库暂未命中本题细分模板）"]
     fallback_methods = [
         {
-            "name": "条件拆解正推法",
-            "when_to_use": "题干给出明确已知条件或表达式",
-            "steps": "逐条圈出已知量与限制条件，匹配对应章节的核心公式或定理",
+            "name": "切换自定义 API Key 看原题图逐行推导（最推荐）",
+            "when_to_use": "题干以复杂公式、几何图形或 OCR 残缺截图为主",
+            "steps": "在上方切换「使用我自己的 API Key」（支持免费 Gemini 2.5 Flash / 智谱 GLM-4V-Flash），直接读取高清原图生成完整 LaTeX 解答",
         },
         {
-            "name": "特例代入 / 逆向排错法",
-            "when_to_use": "选择题、概念辨析题或复杂抽象题",
-            "steps": "构造极简特例（如取 x=0、n=1 或 3 节点小树）快速排除错误选项",
+            "name": "补充题干核心考点关键词后重新离线匹配",
+            "when_to_use": "断网离线使用，且题干仅保留少量截图字符",
+            "steps": "在错题题干中补全关键考点词（如「洛必达」「分部积分」「格林公式」「二叉树」「高斯定理」等）后重新点击分析",
         },
     ]
     return {
         "mode": "offline_rule",
-        "matched_rule_title": f"{subject} · 通用解题思路（离线兜底）",
+        "matched_rule_title": f"{display_subj} · 离线规则库暂未命中细分题型",
         "associated_knowledge": fallback_knowledge,
         "available_methods": fallback_methods,
         "best_method": {
-            "name": "先定位章节核心定理，再结合特例自检",
-            "reason": "当前题干文本特征较少（若为纯公式/图形截图，建议切换「自定义 API Key」开启看图解题获得逐行精确推导）。",
-            "steps": "① 先确认题目所属章节与考点；② 列出关键公式并分步书写；③ 用边界值或量纲验证结果合理性。",
+            "name": "诚实提示：当前题干未命中离线细分模板",
+            "reason": (
+                f"离线模式基于本地 {total_rules} 类结构化规则运行（已严格锁定【{display_subj}】同学科范围，避免跨科误配），"
+                "不会在缺乏题干特征时编造具体推导步骤。"
+            ),
+            "steps": "① 若本题为公式/图形截图导致 OCR 文本不全，推荐切至「使用我自己的 API Key」看高清原图获取逐行推导；② 若需纯离线匹配，可先在题干补全核心公式/考点关键词再试。",
         },
-        "error_diagnosis": "建议重点核对题干隐含前提、符号正负及最终单位/常数项。",
-        "transfer_tip": "可尝试在「AI 模型设置」填入免费 Gemini / DeepSeek / 智谱 API Key，即可直接看原图生成完整解答。",
+        "error_diagnosis": "未命中细分规则通常是由于题干公式被 OCR 截断、文本特征过少，或题型属于超纲冷门变式。",
+        "transfer_tip": "填入免费视觉模型 API Key（仅存本机浏览器，不入库）即可直接看原图输出精准解题步骤。",
         "answer_suggestion": (
-            f"【离线通用思路】请结合【{subject}】对应章节核心定理分步求解；"
-            "若本题包含复杂公式或示意图，可切换到「自定义 API Key」模式让视觉大模型直接看原图生成详细解析。"
+            f"【离线规则暂未命中】当前【{display_subj}】离线规则库（共 {total_rules} 类题型）未能从现有题干文本中匹配到确切细分题型，系统拒绝输出无关跨科结论或空泛套话。\n\n"
+            "建议操作：\n"
+            "1. 在上方切换「使用我自己的 API Key」（如免费 Gemini / 智谱 GLM-4V-Flash），让视觉大模型直接看原题高清图写出逐行解答；\n"
+            "2. 或补充题干中的核心定理/公式关键词后再执行离线规则匹配。"
         ),
         "recommended_tag_ids": tag_ids,
-        "kb_total_rules": get_rule_count(),
+        "kb_total_rules": total_rules,
     }
 
 
@@ -273,7 +292,7 @@ def suggest_question_diagnosis(
     image_bytes: bytes | None = None,
 ) -> dict:
     """双模式 AI 错题分析入口：
-    - mode="offline"：强制走本地 39 类结构化考点-解法知识库（100% 离线零费用）；
+    - mode="offline"：强制走本地结构化考点-解法知识库（100% 离线零费用）；
     - mode="custom_api"：使用前端传入的自定义 API Key 调真实大模型（含多模态看图解题）；
     - mode="auto"：若服务端 .env 开启了 LLM 则优先走 LLM，否则走离线规则库。
     """
@@ -444,7 +463,7 @@ def stream_ai_followup_chat(
             yield _sse({"done": True, "mode": "error"})
             return
 
-    # 离线模式流式答疑：结合 39 类知识规则库与用户追问关键词生成精准分步响应并模拟 SSE 分块推送
+    # 离线模式流式答疑：结合离线知识规则库与用户追问关键词生成精准分步响应并模拟 SSE 分块推送
     diag = _run_offline_rule_engine(subject=subject, stem_text=stem_text, available_tags=[])
     q_low = user_question.lower()
     if any(k in q_low for k in ("为什么", "原因", "区别", "比较", "哪个好")):

@@ -469,7 +469,7 @@ export const ReviewProofreadPane: React.FC<ReviewProofreadPaneProps> = ({
         </div>
       </Card>
 
-      {/* 双模式 AI 辅助解题弹窗（离线 39 类知识库 / 自填 API Key 看图解题） */}
+      {/* 双模式 AI 辅助解题弹窗（离线 113 类知识库 / 自填 API Key 看图解题） */}
       <AiAssistantModal
         open={aiModalOpen}
         onClose={() => setAiModalOpen(false)}

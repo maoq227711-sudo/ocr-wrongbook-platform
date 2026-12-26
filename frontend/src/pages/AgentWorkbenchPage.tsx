@@ -1,6 +1,6 @@
-/** AI Agent 智能工作台（v1.3.0）：多模态原题图文卡片召回、离线/自备 Key 在线双模切换、Context Window 预算与三阶段复习 Workflow */
+/** AI Agent 智能工作台（v1.4.0）：零前置纯文本原题卡片直出、卡片就地硬删除、离线/自备 Key 在线双模切换、Context Window 预算与三阶段复习 Workflow */
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Badge,
@@ -12,6 +12,7 @@ import {
   Image,
   Input,
   InputNumber,
+  Popconfirm,
   Progress,
   Row,
   Segmented,
@@ -28,6 +29,7 @@ import {
   BranchesOutlined,
   BulbOutlined,
   CheckCircleOutlined,
+  CheckOutlined,
   CloudOutlined,
   DatabaseOutlined,
   DeleteOutlined,
@@ -39,12 +41,16 @@ import {
   RobotOutlined,
   SendOutlined,
   SettingOutlined,
+  ShoppingCartOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { useNavigate } from "react-router-dom";
-import { agentApi } from "../api/endpoints";
+import { isHandledApiError } from "../api/client";
+import { agentApi, questionApi } from "../api/endpoints";
 import { MarkdownKatex } from "../components/MarkdownKatex";
 import { StructuredStem } from "../components/StructuredStem";
+import { useAuthStore } from "../stores/authStore";
+import { useBasketStore } from "../stores/basketStore";
 import {
   ERROR_REASON_LABELS,
   QUESTION_TYPE_LABELS,
@@ -141,7 +147,33 @@ interface ChatBubble {
   meta?: AgentChatResponse;
 }
 
+const AGENT_SESSION_KEY_PREFIX = "ocr_wrongbook_agent_session_";
+
+function getAgentSessionStorageKey(userId?: number | null): string {
+  return `${AGENT_SESSION_KEY_PREFIX}${userId ?? "anon"}`;
+}
+
+function createFreshSessionId(): string {
+  return `web-agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function loadOrCreateSessionId(userId?: number | null): string {
+  const key = getAgentSessionStorageKey(userId);
+  try {
+    const saved = sessionStorage.getItem(key);
+    if (saved && saved.trim()) {
+      return saved.trim();
+    }
+    const fresh = createFreshSessionId();
+    sessionStorage.setItem(key, fresh);
+    return fresh;
+  } catch {
+    return createFreshSessionId();
+  }
+}
+
 const QUICK_PROMPTS = [
+  "把我错题本里最新的那道错题发给我",
   "展示我错题本里最新的带图错题",
   "今天有哪些到期错题需要按艾宾浩斯曲线复习？",
   "帮我检索高等数学里洛必达法则相关错题",
@@ -166,19 +198,29 @@ const RELATION_LABELS: Record<string, { text: string; color: string }> = {
 
 interface AgentQuestionCardViewProps {
   card: AgentQuestionCard;
+  displayIndex: number;
+  inBasket: boolean;
+  onToggleBasket: (card: AgentQuestionCard) => void;
   onFindSimilar: (card: AgentQuestionCard) => void;
   onDiagnose: (card: AgentQuestionCard) => void;
   onOpenWrongBook: () => void;
+  onDelete: (card: AgentQuestionCard) => void;
   disabled?: boolean;
+  deleting?: boolean;
 }
 
 /** 单道多模态原题图文卡片：默认优先展示高清错题原图，点击可全屏放大，折叠附带 OCR 题干与参考解析 */
 const AgentQuestionCardView: React.FC<AgentQuestionCardViewProps> = ({
   card,
+  displayIndex,
+  inBasket,
+  onToggleBasket,
   onFindSimilar,
   onDiagnose,
   onOpenWrongBook,
+  onDelete,
   disabled,
+  deleting,
 }) => {
   const rel = RELATION_LABELS[card.relation] || { text: "关联错题", color: "default" };
   const scoreBadge =
@@ -192,9 +234,10 @@ const AgentQuestionCardView: React.FC<AgentQuestionCardViewProps> = ({
     <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs hover:border-blue-300 transition-colors space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
         <Space wrap size={[6, 6]}>
-          <Tag color="geekblue" className="m-0 font-semibold">
-            错题 #{card.question_id}
-          </Tag>
+          <span className="inline-flex items-center justify-center px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-xs font-semibold">
+            #{displayIndex}
+          </span>
+          <span className="text-[11px] text-slate-400">记录 ID:{card.question_id}</span>
           <Tag color="blue" className="m-0">
             {card.subject}
           </Tag>
@@ -224,7 +267,17 @@ const AgentQuestionCardView: React.FC<AgentQuestionCardViewProps> = ({
           )}
         </Space>
 
-        <Space size={4}>
+        <Space wrap size={4}>
+          <Button
+            size="small"
+            type={inBasket ? "primary" : "text"}
+            ghost={inBasket}
+            icon={inBasket ? <CheckOutlined /> : <ShoppingCartOutlined />}
+            disabled={disabled}
+            onClick={() => onToggleBasket(card)}
+          >
+            {inBasket ? "已在组卷篮" : "加入组卷篮"}
+          </Button>
           <Button
             size="small"
             type="text"
@@ -246,6 +299,26 @@ const AgentQuestionCardView: React.FC<AgentQuestionCardViewProps> = ({
           <Button size="small" type="link" icon={<LinkOutlined />} onClick={onOpenWrongBook}>
             错题本
           </Button>
+          <Popconfirm
+            title="确认永久删除该错题？"
+            description="将联动删除数据库记录、独占原图并同步清理会话记忆。"
+            okText="确认删除"
+            okButtonProps={{ danger: true }}
+            cancelText="取消"
+            disabled={disabled || deleting}
+            onConfirm={() => onDelete(card)}
+          >
+            <Button
+              size="small"
+              danger
+              type="text"
+              icon={<DeleteOutlined />}
+              disabled={disabled}
+              loading={deleting}
+            >
+              删除
+            </Button>
+          </Popconfirm>
         </Space>
       </div>
 
@@ -255,7 +328,7 @@ const AgentQuestionCardView: React.FC<AgentQuestionCardViewProps> = ({
           <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5 flex flex-col items-center">
             <Image
               src={card.source_img_url}
-              alt={`错题 #${card.question_id} 原题图片`}
+              alt={`错题 #${displayIndex}（记录 ID:${card.question_id}）原题图片`}
               style={{ maxHeight: 260, objectFit: "contain" }}
               className="rounded max-w-full"
             />
@@ -337,7 +410,15 @@ const AgentQuestionCardView: React.FC<AgentQuestionCardViewProps> = ({
 
 export const AgentWorkbenchPage: React.FC = () => {
   const navigate = useNavigate();
-  const [sessionId] = useState<string>(() => `web-agent-${Date.now().toString(36)}`);
+  const currentUserId = useAuthStore((s) => s.user?.id);
+  const basketItems = useBasketStore((s) => s.items);
+  const addBasketItem = useBasketStore((s) => s.addItem);
+  const removeBasketItem = useBasketStore((s) => s.removeItem);
+
+  const [sessionId, setSessionId] = useState<string>(() =>
+    loadOrCreateSessionId(useAuthStore.getState().user?.id)
+  );
+  const activeSessionIdRef = useRef<string>(sessionId);
   const [tools, setTools] = useState<AgentToolSpec[]>([]);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [loadingTools, setLoadingTools] = useState(false);
@@ -354,12 +435,25 @@ export const AgentWorkbenchPage: React.FC = () => {
   const [bubbles, setBubbles] = useState<ChatBubble[]>([]);
   const [query, setQuery] = useState("");
   const [sending, setSending] = useState(false);
+  const [deletingCardId, setDeletingCardId] = useState<number | null>(null);
 
   // 复习计划 Workflow 状态
   const [wfSubject, setWfSubject] = useState<string>("");
   const [wfLimit, setWfLimit] = useState<number>(5);
   const [wfLoading, setWfLoading] = useState(false);
   const [wfResult, setWfResult] = useState<StudyPlanWorkflowResponse | null>(null);
+
+  // 登录用户切换时平级切换对应隔离会话 ID 并清空本地气泡，避免在 updater 内触发副作用
+  useEffect(() => {
+    const nextSid = loadOrCreateSessionId(currentUserId);
+    if (activeSessionIdRef.current !== nextSid) {
+      activeSessionIdRef.current = nextSid;
+      setSessionId(nextSid);
+      setBubbles([]);
+      setMemory(null);
+      setWfResult(null);
+    }
+  }, [currentUserId]);
 
   useEffect(() => {
     try {
@@ -381,21 +475,43 @@ export const AgentWorkbenchPage: React.FC = () => {
     }
   }, []);
 
-  const loadMemory = useCallback(async () => {
-    try {
-      const snap = await agentApi.getMemory(sessionId);
-      setMemory(snap);
-    } catch {
-      // 初始空会话忽略错误
-    }
-  }, [sessionId]);
+  const loadMemory = useCallback(
+    async (hydrateBubbles = false, isCancelled?: () => boolean) => {
+      const targetSid = sessionId;
+      try {
+        const snap = await agentApi.getMemory(targetSid);
+        // 丢弃已取消或过期的异步响应，防止清空记忆或切换账号后旧历史回显
+        if (isCancelled?.() || activeSessionIdRef.current !== targetSid) {
+          return;
+        }
+        setMemory(snap);
+        if (hydrateBubbles && snap.exists && snap.history.length > 0) {
+          setBubbles((prev) => {
+            if (prev.length > 0) return prev;
+            return snap.history.map((h, idx) => ({
+              id: `restored-${targetSid}-${idx}`,
+              role: h.role === "user" ? "user" : "assistant",
+              content: h.content,
+            }));
+          });
+        }
+      } catch {
+        // 初始空会话忽略错误
+      }
+    },
+    [sessionId]
+  );
 
   useEffect(() => {
     loadRegistry(categoryFilter);
   }, [categoryFilter, loadRegistry]);
 
   useEffect(() => {
-    loadMemory();
+    let cancelled = false;
+    loadMemory(true, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, [loadMemory]);
 
   const handleModeChange = (nextMode: "offline" | "online") => {
@@ -418,7 +534,7 @@ export const AgentWorkbenchPage: React.FC = () => {
 
   const handleSend = async (customText?: string) => {
     const clean = (customText ?? query).trim();
-    if (!clean || sending) return;
+    if (!clean || sending || deletingCardId !== null) return;
 
     if (agentMode === "online" && !aiConfig.apiKey.trim()) {
       setShowKeyPanel(true);
@@ -466,11 +582,105 @@ export const AgentWorkbenchPage: React.FC = () => {
     }
   };
 
+  const handleDeleteCard = async (card: AgentQuestionCard) => {
+    setDeletingCardId(card.question_id);
+    try {
+      await questionApi.remove(card.question_id);
+      // 同步从全局组卷篮移出已删错题，保证顶部徽标与导出页实时一致
+      useBasketStore.getState().removeItem(card.question_id);
+      // 从全部历史气泡彻底移除同一错题卡片
+      setBubbles((prev) =>
+        prev.map((b) => {
+          if (b.role !== "assistant" || !b.meta?.question_cards?.length) {
+            return b;
+          }
+          const prevCards = b.meta.question_cards;
+          if (!prevCards.some((c) => c.question_id === card.question_id)) {
+            return b;
+          }
+          const nextCards = prevCards.filter((c) => c.question_id !== card.question_id);
+          const prevMode =
+            b.meta.display_mode || (prevCards.length > 0 ? "cards_with_analysis" : "text_only");
+          const isEmptiedCardsOnly = nextCards.length === 0 && prevMode === "cards_only";
+          return {
+            ...b,
+            content: isEmptiedCardsOnly ? "已删除该批召回错题" : b.content,
+            meta: {
+              ...b.meta,
+              question_cards: nextCards,
+              display_mode: isEmptiedCardsOnly ? "text_only" : b.meta.display_mode,
+            },
+          };
+        })
+      );
+      // 同步清理已生成的复习计划 Workflow 结果中的已删题并重算预计耗时
+      setWfResult((prev) => {
+        if (!prev) return prev;
+        const nextActionItems = prev.action_items.filter(
+          (it) => it.question_id !== card.question_id
+        );
+        const nextCitations = prev.citations.filter(
+          (c) => c.question_id !== card.question_id && c.id !== card.question_id
+        );
+        if (
+          nextActionItems.length === prev.action_items.length &&
+          nextCitations.length === prev.citations.length
+        ) {
+          return prev;
+        }
+        const nextEstimatedMinutes = nextActionItems.reduce(
+          (sum, it) => sum + (Number(it.estimated_minutes) || 0),
+          0
+        );
+        return {
+          ...prev,
+          action_items: nextActionItems,
+          citations: nextCitations,
+          estimated_minutes: nextEstimatedMinutes,
+        };
+      });
+      await loadMemory();
+      message.success("已彻底删除错题并同步清理记忆");
+    } catch (err) {
+      if (!isHandledApiError(err)) {
+        message.error(err instanceof Error ? err.message : "删除错题失败");
+      }
+    } finally {
+      setDeletingCardId(null);
+    }
+  };
+
+  const handleToggleBasket = (card: AgentQuestionCard) => {
+    const exists = basketItems.some((it) => it.id === card.question_id);
+    if (exists) {
+      removeBasketItem(card.question_id);
+      message.info(`已将错题（记录 ID:${card.question_id}）移出组卷篮`);
+    } else {
+      addBasketItem({
+        id: card.question_id,
+        subject: card.subject,
+        question_type: card.question_type,
+        stem_text: card.stem_text,
+        wrong_count: card.wrong_count,
+        tags: card.tags || [],
+      });
+      message.success("已加入组卷篮，可随时前往「组卷导出」生成 PDF 试卷");
+    }
+  };
+
   const handleClearMemory = async () => {
     try {
       await agentApi.clearMemory(sessionId);
+      const nextSid = createFreshSessionId();
+      activeSessionIdRef.current = nextSid;
+      try {
+        sessionStorage.setItem(getAgentSessionStorageKey(currentUserId), nextSid);
+      } catch {
+        // 忽略存储异常
+      }
       setBubbles([]);
-      await loadMemory();
+      setMemory(null);
+      setSessionId(nextSid);
       message.success("已清空当前会话多轮记忆与实体上下文");
     } catch (err) {
       message.error(err instanceof Error ? err.message : "清空记忆失败");
@@ -502,8 +712,8 @@ export const AgentWorkbenchPage: React.FC = () => {
         type="info"
         showIcon
         icon={<RobotOutlined />}
-        message="LangChain AI Agent 多模态全栈工作台（v1.3.0）"
-        description="支持「零 Key 离线确定性规划」与「自备 API Key 在线 ChatOpenAI.bind_tools()」双模切换；错题检索、同类题串联与 3 阶段复习规划均直接返回 HMAC 限时签名原题高清图片卡片，新录入或更新的错题图片实时自动同步。"
+        message="LangChain AI Agent 多模态全栈工作台（v1.4.0）"
+        description="支持「零 Key 离线确定性规划」与「自备 API Key 在线 ChatOpenAI.bind_tools()」双模切换；命中错题时零前置纯文本直出高清原题图片卡片（诊断/分析模式下卡片置顶、解析紧随其下），并支持卡片右上角四层联动硬删除与会话记忆实时同步。"
       />
 
       {/* 双模推理引擎切换与 API Key 配置条 */}
@@ -635,7 +845,12 @@ export const AgentWorkbenchPage: React.FC = () => {
                         </Text>
                         <Space wrap size={[6, 6]}>
                           {QUICK_PROMPTS.map((p) => (
-                            <Button key={p} size="small" onClick={() => handleSend(p)} disabled={sending}>
+                            <Button
+                              key={p}
+                              size="small"
+                              onClick={() => handleSend(p)}
+                              disabled={sending || deletingCardId !== null}
+                            >
                               {p}
                             </Button>
                           ))}
@@ -649,93 +864,134 @@ export const AgentWorkbenchPage: React.FC = () => {
                             className="my-12"
                           />
                         ) : (
-                          bubbles.map((b) => (
-                            <div
-                              key={b.id}
-                              className={`flex flex-col ${b.role === "user" ? "items-end" : "items-start"}`}
-                            >
+                          bubbles.map((b) => {
+                            const isUser = b.role === "user";
+                            const cards = !isUser ? b.meta?.question_cards || [] : [];
+                            const mode = !isUser
+                              ? b.meta?.display_mode ||
+                                (cards.length > 0 ? "cards_with_analysis" : "text_only")
+                              : "text_only";
+                            const showCards = !isUser && cards.length > 0;
+                            // 方案 1：cards_only 且命中错题卡片时完全跳过前置纯文本气泡，直接渲染原题图片卡片流
+                            const showTextBubble = isUser || !showCards || mode !== "cards_only";
+                            const cardsOnTop = !isUser && showCards && mode === "cards_with_analysis";
+
+                            const textBubble = showTextBubble ? (
                               <div
                                 className={`max-w-[95%] rounded-xl px-4 py-2.5 text-sm ${
-                                  b.role === "user"
+                                  isUser
                                     ? "bg-blue-600 text-white whitespace-pre-wrap"
                                     : "bg-white border border-slate-200 text-slate-800 shadow-xs"
-                                }`}
+                                } ${cardsOnTop ? "mt-2.5" : ""}`}
                               >
-                                {b.role === "user" ? (
+                                {isUser ? (
                                   b.content
                                 ) : (
                                   <MarkdownKatex content={b.content} className="leading-relaxed" />
                                 )}
                               </div>
+                            ) : null;
 
-                              {/* 多模态错题原题图片卡片列表 */}
-                              {b.meta?.question_cards && b.meta.question_cards.length > 0 && (
-                                <div className="mt-2.5 w-full space-y-2.5">
-                                  <div className="flex items-center justify-between text-xs text-slate-500 px-0.5">
-                                    <Space size={6}>
-                                      <FileImageOutlined className="text-blue-600" />
-                                      <Text strong className="text-xs text-slate-700">
-                                        已实时同步错题本原题卡片（{b.meta.question_cards.length} 道，含{" "}
-                                        {b.meta.question_cards.filter((c) => c.has_image).length} 道原图）
-                                      </Text>
-                                    </Space>
-                                  </div>
-                                  <Image.PreviewGroup>
-                                    <div className="space-y-2.5">
-                                      {b.meta.question_cards.map((card) => (
-                                        <AgentQuestionCardView
-                                          key={`${b.id}-q-${card.question_id}`}
-                                          card={card}
-                                          disabled={sending}
-                                          onFindSimilar={(c) =>
-                                            handleSend(`帮我找错题 #${c.question_id} 的同类题举一反三`)
-                                          }
-                                          onDiagnose={(c) =>
-                                            handleSend(
-                                              `帮我诊断这道${c.subject}错题的考点和最优解法：${c.stem_preview}`
-                                            )
-                                          }
-                                          onOpenWrongBook={() => navigate("/wrongbook")}
-                                        />
-                                      ))}
-                                    </div>
-                                  </Image.PreviewGroup>
+                            const cardsBlock = showCards ? (
+                              <div
+                                className={`${
+                                  showTextBubble && !cardsOnTop ? "mt-2.5 " : ""
+                                }w-full space-y-2.5`}
+                              >
+                                <div className="flex items-center justify-between text-xs text-slate-500 px-0.5">
+                                  <Space size={6}>
+                                    <FileImageOutlined className="text-blue-600" />
+                                    <Text strong className="text-xs text-slate-700">
+                                      已实时同步错题本原题卡片（{cards.length} 道，含{" "}
+                                      {cards.filter((c) => c.has_image).length} 道原图）
+                                    </Text>
+                                  </Space>
                                 </div>
-                              )}
+                                <Image.PreviewGroup>
+                                  <div className="space-y-2.5">
+                                    {cards.map((card, idx) => (
+                                      <AgentQuestionCardView
+                                        key={`${b.id}-q-${card.question_id}`}
+                                        card={card}
+                                        displayIndex={idx + 1}
+                                        inBasket={basketItems.some((it) => it.id === card.question_id)}
+                                        disabled={sending || deletingCardId !== null}
+                                        deleting={deletingCardId === card.question_id}
+                                        onToggleBasket={handleToggleBasket}
+                                        onFindSimilar={(c) =>
+                                          handleSend(`帮我找错题 #${c.question_id} 的同类题举一反三`)
+                                        }
+                                        onDiagnose={(c) =>
+                                          handleSend(
+                                            `帮我诊断这道${c.subject}错题的考点和最优解法：${c.stem_preview}`
+                                          )
+                                        }
+                                        onOpenWrongBook={() => navigate("/wrongbook")}
+                                        onDelete={(c) => handleDeleteCard(c)}
+                                      />
+                                    ))}
+                                  </div>
+                                </Image.PreviewGroup>
+                              </div>
+                            ) : null;
 
-                              {b.meta && (
-                                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
-                                  <Tag
-                                    color={b.meta.mode === "online" ? "green" : "blue"}
-                                    className="m-0"
-                                  >
-                                    {b.meta.mode === "online" ? "在线 LLM 模式" : "离线零 Key 模式"}
-                                  </Tag>
-                                  <Tag color="geekblue" className="m-0">
-                                    Trace: {b.meta.trace_id}
-                                  </Tag>
-                                  {b.meta.steps.map((s) => (
+                            return (
+                              <div
+                                key={b.id}
+                                className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
+                              >
+                                {cardsOnTop ? (
+                                  <>
+                                    {cardsBlock}
+                                    {textBubble}
+                                  </>
+                                ) : (
+                                  <>
+                                    {textBubble}
+                                    {cardsBlock}
+                                  </>
+                                )}
+
+                                {b.meta && (
+                                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
                                     <Tag
-                                      key={`${b.id}-${s.step}`}
-                                      color={s.ok ? "success" : "error"}
+                                      color={b.meta.mode === "online" ? "green" : "blue"}
                                       className="m-0"
                                     >
-                                      Tool: {s.tool} ({s.latency_ms} ms)
+                                      {b.meta.mode === "online" ? "在线 LLM 模式" : "离线零 Key 模式"}
                                     </Tag>
-                                  ))}
-                                  {b.meta.used_memory && (
-                                    <Tag color="purple" className="m-0">
-                                      命中多轮指代记忆
+                                    <Tag color="geekblue" className="m-0">
+                                      Trace: {b.meta.trace_id}
                                     </Tag>
-                                  )}
-                                  <Tag color="default" className="m-0">
-                                    溯源引用: {b.meta.citations.length} 项
-                                  </Tag>
-                                  <Text type="secondary">总耗时 {b.meta.total_latency_ms} ms</Text>
-                                </div>
-                              )}
-                            </div>
-                          ))
+                                    {b.meta.steps.length > 0 ? (
+                                      b.meta.steps.map((s) => (
+                                        <Tag
+                                          key={`${b.id}-${s.step}`}
+                                          color={s.ok ? "success" : "error"}
+                                          className="m-0"
+                                        >
+                                          Tool: {s.tool} ({s.latency_ms} ms)
+                                        </Tag>
+                                      ))
+                                    ) : (
+                                      <Tag color="cyan" className="m-0">
+                                        {b.meta.mode === "online" ? "大模型直接对话" : "离线对话引导（未触发搜题）"}
+                                      </Tag>
+                                    )}
+                                    {b.meta.used_memory && (
+                                      <Tag color="purple" className="m-0">
+                                        命中多轮指代记忆
+                                      </Tag>
+                                    )}
+                                    <Tag color="default" className="m-0">
+                                      溯源引用: {b.meta.citations.length} 项
+                                    </Tag>
+                                    <Text type="secondary">总耗时 {b.meta.total_latency_ms} ms</Text>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
                         )}
                       </div>
 
@@ -744,13 +1000,18 @@ export const AgentWorkbenchPage: React.FC = () => {
                           value={query}
                           onChange={(e) => setQuery(e.target.value)}
                           onPressEnter={() => handleSend()}
-                          placeholder="例如：展示我错题本里最新的带图错题，或“今天有哪些到期错题需要复习？”"
-                          disabled={sending}
+                          placeholder={
+                            agentMode === "online"
+                              ? "在线大模型模式（支持自由对话 + 自动调错题工具）：可任意提问、追问或检索错题..."
+                              : "离线规则模式（零 Key）：可打招呼，或输入如“把我错题本里最新的那道错题发给我”“最新三道错题”"
+                          }
+                          disabled={sending || deletingCardId !== null}
                         />
                         <Button
                           type="primary"
                           icon={<SendOutlined />}
                           loading={sending}
+                          disabled={sending || deletingCardId !== null}
                           onClick={() => handleSend()}
                         >
                           发送执行
@@ -842,9 +1103,12 @@ export const AgentWorkbenchPage: React.FC = () => {
                                 >
                                   <div className="flex flex-wrap items-start justify-between gap-2 pb-2 border-b border-slate-100">
                                     <Space wrap size={6}>
-                                      <Tag color="geekblue" className="m-0 font-semibold">
-                                        #{idx + 1} · 错题 #{item.question_id}
-                                      </Tag>
+                                      <span className="inline-flex items-center justify-center px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-xs font-semibold">
+                                        #{idx + 1}
+                                      </span>
+                                      <span className="text-[11px] text-slate-400">
+                                        记录 ID:{item.question_id}
+                                      </span>
                                       <Tag color="blue" className="m-0">
                                         {item.subject}
                                       </Tag>
@@ -879,7 +1143,7 @@ export const AgentWorkbenchPage: React.FC = () => {
                                       <div className="rounded-lg border border-slate-200 bg-white p-2.5 flex flex-col items-center">
                                         <Image
                                           src={item.source_img_url}
-                                          alt={`复习错题 #${item.question_id} 原图`}
+                                          alt={`复习错题 #${idx + 1}（记录 ID:${item.question_id}）原图`}
                                           style={{ maxHeight: 240, objectFit: "contain" }}
                                           className="rounded max-w-full"
                                         />
@@ -967,7 +1231,14 @@ export const AgentWorkbenchPage: React.FC = () => {
             size="small"
             title="Context Window 与会话记忆"
             extra={
-              <Button size="small" danger type="text" icon={<DeleteOutlined />} onClick={handleClearMemory}>
+              <Button
+                size="small"
+                danger
+                type="text"
+                icon={<DeleteOutlined />}
+                disabled={sending || deletingCardId !== null}
+                onClick={handleClearMemory}
+              >
                 清空
               </Button>
             }

@@ -335,6 +335,7 @@ export interface AgentChatResponse {
   trace_id: string;
   session_id: string;
   mode: "offline" | "online";
+  display_mode?: "cards_only" | "cards_with_analysis" | "text_only";
   answer: string;
   used_memory: boolean;
   steps: AgentStepTrace[];
@@ -469,7 +470,16 @@ export interface SystemMetrics {
   };
 }
 
-export const SUBJECT_OPTIONS = ["高等数学", "数据结构", "大学物理", "英语", "线性代数", "概率论与数理统计"];
+export const SUBJECT_OPTIONS = [
+  "高等数学",
+  "数据结构",
+  "大学物理",
+  "英语",
+  "线性代数",
+  "概率论与数理统计",
+  "计算机网络",
+  "操作系统",
+];
 
 export const QUESTION_TYPE_LABELS: Record<QuestionType, string> = {
   single_choice: "单选题",

@@ -7,6 +7,22 @@ import type { ApiEnvelope } from "../types";
 export const AUTH_TOKEN_KEY = "ocr_wrongbook_token";
 export const AUTH_USER_KEY = "ocr_wrongbook_user";
 
+const API_ERROR_NOTIFIED_FLAG = "__apiErrorNotified";
+
+function markErrorNotified(err: unknown): void {
+  if (err && typeof err === "object") {
+    (err as Record<string, unknown>)[API_ERROR_NOTIFIED_FLAG] = true;
+  }
+}
+
+/** 判断错误是否已由 Axios 响应拦截器统一弹窗提示过，避免调用处重复弹框 */
+export function isHandledApiError(err: unknown): boolean {
+  return (
+    axios.isAxiosError(err) ||
+    Boolean(err && typeof err === "object" && (err as Record<string, unknown>)[API_ERROR_NOTIFIED_FLAG])
+  );
+}
+
 export const http = axios.create({
   baseURL: "/api/v1",
   timeout: 30000,
@@ -25,7 +41,9 @@ http.interceptors.response.use(
     const body = response.data as ApiEnvelope<unknown>;
     if (body && typeof body.code === "number" && body.code !== 0) {
       message.error(body.message || "请求失败");
-      return Promise.reject(new Error(body.message || "业务处理失败"));
+      const err = new Error(body.message || "业务处理失败");
+      markErrorNotified(err);
+      return Promise.reject(err);
     }
     return response;
   },
@@ -46,6 +64,7 @@ http.interceptors.response.use(
     } else {
       message.error(serverMsg || error.message || "网络异常，请检查后端服务是否已启动");
     }
+    markErrorNotified(error);
     return Promise.reject(error);
   }
 );

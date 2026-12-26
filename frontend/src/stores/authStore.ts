@@ -27,9 +27,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   user: readStoredUser(),
   setAuth: (token, user) => {
     const prevUserId = get().user?.id;
-    // 切换账号时强制清空上一用户的组卷篮缓存，防止跨账号泄露题干或导出 403
+    // 切换账号时强制清空上一用户的组卷篮与 Agent 会话缓存，防止跨账号泄露题干或串话
     if (prevUserId && prevUserId !== user.id) {
       useBasketStore.getState().clear();
+      try {
+        sessionStorage.removeItem(`ocr_wrongbook_agent_session_${prevUserId}`);
+      } catch {
+        // 忽略浏览器存储访问异常
+      }
     }
     localStorage.setItem(AUTH_TOKEN_KEY, token);
     localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
@@ -40,8 +45,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ user });
   },
   logout: () => {
+    const prevUserId = get().user?.id;
     localStorage.removeItem(AUTH_TOKEN_KEY);
     localStorage.removeItem(AUTH_USER_KEY);
+    try {
+      sessionStorage.removeItem(`ocr_wrongbook_agent_session_${prevUserId ?? "anon"}`);
+      sessionStorage.removeItem("ocr_wrongbook_agent_session_anon");
+    } catch {
+      // 忽略浏览器存储访问异常
+    }
     useBasketStore.getState().clear();
     set({ token: null, user: null });
   },

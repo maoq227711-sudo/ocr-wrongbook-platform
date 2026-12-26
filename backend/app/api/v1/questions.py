@@ -1,6 +1,7 @@
 """错题归集、多维检索、TF-IDF 查重、累加错次与 AI 诊断路由（/api/v1/questions）。"""
 
 import io
+import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -33,8 +34,10 @@ from app.schemas.question_business import (
 )
 from app.services.ai_helper import stream_ai_followup_chat, suggest_question_diagnosis
 from app.services.dedup_service import find_similar_questions, normalize_stem
+from app.services.langchain_agent import agent_memory_store
 from app.services.vector_index import local_vector_index
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/questions", tags=["错题本管理"])
 
 
@@ -77,7 +80,7 @@ def check_duplicate(
     return ok({"has_duplicate": len(similar) > 0, "similar_questions": similar})
 
 
-@router.post("/ai-suggest", summary="双模式 AI 错题分析（离线 39 类知识规则库 / 自定义 API Key 多模态看图解题）")
+@router.post("/ai-suggest", summary="双模式 AI 错题分析（离线 113 类知识规则库 / 自定义 API Key 多模态看图解题）")
 def ai_suggest(
     payload: AiSuggestRequest,
     request: Request,
@@ -149,6 +152,7 @@ def ai_suggest(
         subject=payload.subject.strip(),
         exclude_question_id=payload.question_id,
         top_k=2,
+        enable_intent_routing=False,
     )
     result["rag_references"] = {
         "engine": "local_tfidf_l2_vector",
@@ -159,7 +163,7 @@ def ai_suggest(
     return ok(result)
 
 
-@router.get("/semantic-search", summary="轻量级本地向量语义检索（联合检索 39 类知识库与本人错题库）")
+@router.get("/semantic-search", summary="轻量级本地向量语义检索（联合检索 113 类知识库与本人错题库）")
 def semantic_search_questions(
     q: str = Query(..., min_length=1, max_length=500, description="自然语言或考点关键词"),
     subject: str | None = Query(default=None),
@@ -572,20 +576,65 @@ def increment_wrong_count(
     return ok(_serialize_question(question), message="已累加历史错题频次")
 
 
-@router.delete("/{question_id}", summary="删除错题")
+@router.delete("/{question_id}", summary="彻底删除错题（联动清理 DB、独占原图、Agent 记忆与缓存）")
 def delete_question(
     question_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """删除本人错题（严格校验所有权）。"""
+    """四层联动硬删除本人错题：数据库记录、无引用独占磁盘原图、Agent 会话记忆及学情缓存。"""
     question = db.get(WrongQuestion, question_id)
     if question is None:
         raise BusinessException("错题不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_owner_or_admin(question.user_id, current_user)
 
+    # 1. 删除前留存所属用户与原始图片路径，确保记忆与文件清理严格按原归属执行
     owner_id = question.user_id
+    raw_img_url = question.source_img_url
+
+    # 2. 物理删除数据库错题记录
     db.delete(question)
     db.commit()
+
+    # 3. 仅当无其他错题或 OCR 任务继续引用时，物理删除磁盘独占原图
+    if raw_img_url:
+        other_question_refs = int(
+            db.scalar(
+                select(func.count(WrongQuestion.id)).where(WrongQuestion.source_img_url == raw_img_url)
+            )
+            or 0
+        )
+        ocr_task_refs = int(
+            db.scalar(
+                select(func.count(OcrTask.id)).where(
+                    or_(
+                        OcrTask.cropped_img_url == raw_img_url,
+                        OcrTask.preprocessed_img_url == raw_img_url,
+                    )
+                )
+            )
+            or 0
+        )
+        if other_question_refs == 0 and ocr_task_refs == 0:
+            parsed_url = StorageBackend.parse_api_url(raw_img_url)
+            if parsed_url is not None:
+                try:
+                    get_storage().delete(parsed_url[0], parsed_url[1])
+                except FileNotFoundError:
+                    # 磁盘文件已不存在时静默忽略
+                    pass
+                except (OSError, BusinessException) as exc:
+                    # 文件系统或路径校验异常记录告警，但不阻塞删题成功与后续记忆清理
+                    logger.warning(
+                        "清理孤儿原题图片失败 (question_id=%s, url=%s): %s",
+                        question_id,
+                        raw_img_url,
+                        exc,
+                    )
+
+    # 4. 清除该用户所有 Agent 会话中的该错题记忆与历史引用
+    agent_memory_store.purge_question(user_id=owner_id, question_id=question_id)
+
+    # 5. 失效该用户的学情分析缓存
     invalidate_user_analytics_cache(owner_id)
-    return ok({"deleted_id": question_id}, message="错题已删除")
+    return ok({"deleted_id": question_id}, message="错题已彻底删除")

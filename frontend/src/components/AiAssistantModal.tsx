@@ -1,4 +1,4 @@
-/** 双模式 AI 辅助解题弹窗：支持「离线 39 类知识库」与「用户自定义 API Key（仅填 Key 即用，支持看图解题）」自由切换 */
+/** 双模式 AI 辅助解题弹窗：支持「离线 113 类知识库」与「用户自定义 API Key（仅填 Key 即用，支持看图解题）」自由切换 */
 
 import React, { useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Divider, Input, Modal, Select, Space, Spin, Tag, message } from "antd";
@@ -284,7 +284,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               </Tag>
             </div>
             <div className="text-xs text-slate-500 leading-relaxed">
-              内置 6 大学科 39 类高频考点与解法策略图谱，无需联网、无需 API Key，答辩断网也能稳跑。
+              内置 8 大学科 113 类高频考点与解法策略图谱（同学科硬隔离），无需联网、无需 API Key，断网也能稳跑。
             </div>
           </div>
 
@@ -399,7 +399,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                   <Tag color={result.mode === "llm" ? "purple" : "blue"} className="m-0">
                     {result.mode === "llm"
                       ? `在线大模型 · ${result.used_model || ""}${result.used_vision ? "（已看原图）" : ""}`
-                      : `离线知识库（内置 ${result.kb_total_rules ?? 39} 类题型）`}
+                      : `离线知识库（内置 ${result.kb_total_rules ?? 113} 类题型）`}
                   </Tag>
                 </div>
               }

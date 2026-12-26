@@ -1,37 +1,10 @@
-"""离线结构化「考点—解法—最优策略」知识规则库（覆盖 6 大学科 39 类高频考试题型）。"""
+"""离线结构化「考点—解法—最优策略」知识规则库（覆盖 8 大学科 113 类高频考试题型）。"""
 
-from dataclasses import dataclass, field
+from app.services.knowledge_rules_ext import EXTRA_OFFLINE_KNOWLEDGE_RULES
+from app.services.knowledge_rules_types import KnowledgeMethodRule, SolutionMethod
 
-
-@dataclass(frozen=True)
-class SolutionMethod:
-    """单种可行解题方法描述。"""
-
-    name: str
-    when_to_use: str
-    steps: str
-
-
-@dataclass(frozen=True)
-class KnowledgeMethodRule:
-    """高频题型推理规则：将题干特征映射到联想知识点、可行方法集与最优推荐策略。"""
-
-    rule_id: str
-    subject: str
-    title: str
-    keywords: tuple[str, ...]
-    strong_patterns: tuple[str, ...] = field(default_factory=tuple)
-    associated_knowledge: tuple[str, ...] = field(default_factory=tuple)
-    available_methods: tuple[SolutionMethod, ...] = field(default_factory=tuple)
-    best_method_name: str = ""
-    best_method_reason: str = ""
-    best_method_steps: str = ""
-    error_diagnosis: str = ""
-    tag_hints: tuple[str, ...] = field(default_factory=tuple)
-
-
-# 覆盖 6 大学科共 39 类核心高频考试题型规则库
-OFFLINE_KNOWLEDGE_RULES: list[KnowledgeMethodRule] = [
+# 基础 6 大学科 39 类核心高频考试题型规则（底部与扩展 74 类聚合构成 8 学科 113 类）
+_BASE_OFFLINE_KNOWLEDGE_RULES: list[KnowledgeMethodRule] = [
     # ==================== 一、高等数学（13 类） ====================
     KnowledgeMethodRule(
         rule_id="math_sym_definite_integral",
@@ -680,6 +653,63 @@ OFFLINE_KNOWLEDGE_RULES: list[KnowledgeMethodRule] = [
         tag_hints=("阅读理解", "推理判断题", "词义猜测题"),
     ),
 ]
+
+# 聚合 8 大学科共 113 类离线结构化知识规则库（基础 39 类 + 扩展 74 类）
+OFFLINE_KNOWLEDGE_RULES: list[KnowledgeMethodRule] = [
+    *_BASE_OFFLINE_KNOWLEDGE_RULES,
+    *EXTRA_OFFLINE_KNOWLEDGE_RULES,
+]
+
+
+SUBJECT_CANONICAL_MAP: dict[str, str] = {
+    "高等数学": "高等数学",
+    "高数": "高等数学",
+    "微积分": "高等数学",
+    "线性代数": "线性代数",
+    "线代": "线性代数",
+    "概率论": "概率论与数理统计",
+    "概率统计": "概率论与数理统计",
+    "概率论与数理统计": "概率论与数理统计",
+    "数据结构": "数据结构",
+    "算法": "数据结构",
+    "大学物理": "大学物理",
+    "大物": "大学物理",
+    "物理": "大学物理",
+    "英语": "英语",
+    "大学英语": "英语",
+    "计算机网络": "计算机网络",
+    "计网": "计算机网络",
+    "操作系统": "操作系统",
+    "os": "操作系统",
+}
+
+
+def normalize_subject_name(subject: str | None) -> str:
+    """将常见学科简称规范化为知识规则库标准学科名，确保跨模块硬过滤一致。"""
+    raw = (subject or "").strip()
+    if not raw:
+        return ""
+    return SUBJECT_CANONICAL_MAP.get(raw) or SUBJECT_CANONICAL_MAP.get(raw.lower()) or raw
+
+
+def get_subject_aliases(subject: str | None) -> tuple[str, ...]:
+    """返回指定学科对应的标准名及全部同义简称集合，供数据库 IN 过滤避免简称漏召回。"""
+    raw = (subject or "").strip()
+    if not raw:
+        return ()
+    canonical = normalize_subject_name(raw)
+    aliases: list[str] = [canonical]
+    for alias, target in SUBJECT_CANONICAL_MAP.items():
+        if target == canonical and alias not in aliases:
+            aliases.append(alias)
+    if raw not in aliases:
+        aliases.append(raw)
+    return tuple(aliases)
+
+
+def get_covered_subjects() -> frozenset[str]:
+    """返回离线知识规则库当前已覆盖的标准学科集合。"""
+    return frozenset(r.subject for r in OFFLINE_KNOWLEDGE_RULES)
 
 
 def get_rule_count() -> int:
