@@ -8,8 +8,8 @@ from collections import defaultdict, deque
 from typing import Any
 
 import psutil
-from fastapi import Request
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _PROCESS = psutil.Process()
 
@@ -245,38 +245,62 @@ class MetricsCollector:
 metrics_collector = MetricsCollector()
 
 
-class ObservabilityMiddleware(BaseHTTPMiddleware):
-    """全链路观测中间件：自动注入 X-Request-ID 与 X-Response-Time-Ms 并采集接口指标。"""
+class ObservabilityMiddleware:
+    """纯 ASGI 全链路观测中间件：自动注入 X-Request-ID 与 X-Response-Time-Ms 并采集接口指标（零 SSE 缓冲）。"""
 
-    async def dispatch(self, request: Request, call_next):
-        req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:16]
-        request.state.request_id = req_id
-        is_api = request.url.path.startswith("/api/")
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        req_headers = dict(scope.get("headers") or [])
+        raw_req_id = req_headers.get(b"x-request-id")
+        if raw_req_id:
+            cleaned_id = "".join(ch for ch in raw_req_id.decode("latin1").strip() if ch.isalnum() or ch in "-_.")[:64]
+            req_id = cleaned_id or uuid.uuid4().hex[:16]
+        else:
+            req_id = uuid.uuid4().hex[:16]
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["request_id"] = req_id
+
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET").upper()
+        is_api = path.startswith("/api/")
         start = time.perf_counter()
         if is_api:
             metrics_collector.on_request_start()
 
         status_code = 500
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status_code
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 200))
+                elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = req_id
+                headers["X-Response-Time-Ms"] = str(elapsed_ms)
+            await send(message)
+
         try:
-            response = await call_next(request)
-            status_code = response.status_code
-            elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
-            response.headers["X-Request-ID"] = req_id
-            response.headers["X-Response-Time-Ms"] = str(elapsed_ms)
-            return response
+            await self.app(scope, receive, send_wrapper)
         finally:
             elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
             if is_api:
-                matched_route = request.scope.get("route")
+                matched_route = scope.get("route")
                 route_path = getattr(matched_route, "path", None)
                 # 排除通配符 SPA 兜底路由，确保未命中 API 探测归并至 /__unmatched__
                 if not route_path or "{full_path" in str(route_path):
                     route_path = "/__unmatched__" if status_code == 404 else None
                 metrics_collector.on_request_end(
-                    request.url.path,
+                    path,
                     status_code,
                     elapsed_ms,
-                    method=request.method,
+                    method=method,
                     trace_id=req_id,
                     route_template=route_path,
                 )

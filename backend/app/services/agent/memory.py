@@ -134,6 +134,14 @@ class SessionMemoryStore:
                 {
                     "role": "user" if isinstance(m, HumanMessage) else "assistant",
                     "content": str(m.content),
+                    **(
+                        {
+                            "display_mode": m.additional_kwargs.get("display_mode"),
+                            "question_cards": m.additional_kwargs.get("question_cards") or [],
+                        }
+                        if isinstance(m, AIMessage) and m.additional_kwargs
+                        else {}
+                    ),
                 }
                 for m in mem.messages
             ],
@@ -152,7 +160,12 @@ class SessionMemoryStore:
             if item.get("role") == "user":
                 msgs.append(HumanMessage(content=content))
             else:
-                msgs.append(AIMessage(content=content))
+                extra: dict[str, Any] = {}
+                if item.get("display_mode"):
+                    extra["display_mode"] = item["display_mode"]
+                if isinstance(item.get("question_cards"), list):
+                    extra["question_cards"] = item["question_cards"]
+                msgs.append(AIMessage(content=content, additional_kwargs=extra))
         purged_raw = data.get("purged_epochs") or {}
         purged_epochs: dict[int, int] = {}
         for k, v in purged_raw.items():
@@ -311,6 +324,18 @@ class SessionMemoryStore:
             if mem is None:
                 mem = AgentSessionMemory(session_id=session_id, tenant_id=tenant_id, user_id=user_id)
                 self._sessions[key] = mem
+            # 序号作用域墓碑防线同步过滤当轮 ai_msg 携带的已删除错题卡片
+            if mem.purged_epochs and isinstance(ai_msg.additional_kwargs, dict):
+                raw_cards = ai_msg.additional_kwargs.get("question_cards")
+                if isinstance(raw_cards, list) and raw_cards:
+                    kept_cards = [
+                        c for c in raw_cards
+                        if not _is_purged_key(c.get("question_id"), mem.purged_epochs, cutoff)
+                    ]
+                    if len(kept_cards) != len(raw_cards):
+                        ai_msg.additional_kwargs["question_cards"] = kept_cards
+                        if not kept_cards and ai_msg.additional_kwargs.get("display_mode") == "cards_only":
+                            ai_msg.additional_kwargs["display_mode"] = "text_only"
             mem.messages.extend([user_msg, ai_msg])
             self._compact_if_needed_locked(mem)
             mem.entities["turn_count"] = int(mem.entities.get("turn_count", 0)) + 1
@@ -471,6 +496,18 @@ class SessionMemoryStore:
                         mem.messages = new_messages
                         changed = True
 
+                # 3.5 同步剔除历史 AIMessage.additional_kwargs 中残留的已删除错题卡片（防刷新复活）
+                for msg in mem.messages:
+                    if isinstance(msg, AIMessage) and isinstance(msg.additional_kwargs, dict):
+                        cards = msg.additional_kwargs.get("question_cards")
+                        if isinstance(cards, list) and cards:
+                            kept_cards = [c for c in cards if str(c.get("question_id")) != qid_str]
+                            if len(kept_cards) != len(cards):
+                                msg.additional_kwargs["question_cards"] = kept_cards
+                                if not kept_cards and msg.additional_kwargs.get("display_mode") == "cards_only":
+                                    msg.additional_kwargs["display_mode"] = "text_only"
+                                changed = True
+
                 # 4. 剔除摘要中提及目标编号或被删题干前缀的片段
                 if mem.summary_text:
                     segments = [seg.strip() for seg in mem.summary_text.split("；") if seg.strip()]
@@ -493,8 +530,37 @@ class SessionMemoryStore:
         return affected
 
     def _snapshot_locked(self, mem: AgentSessionMemory) -> dict[str, Any]:
+        from app.core.security import sign_file_url
+
         used_tokens = self._calc_memory_tokens_locked(mem)
         util_pct = round(min(100.0, (used_tokens / max(1, self.max_tokens)) * 100.0), 1)
+
+        history_out: list[dict[str, Any]] = []
+        for m in mem.messages:
+            item: dict[str, Any] = {
+                "role": "user" if isinstance(m, HumanMessage) else "assistant",
+                "content": str(m.content),
+            }
+            if isinstance(m, AIMessage) and isinstance(m.additional_kwargs, dict):
+                raw_cards = m.additional_kwargs.get("question_cards") or []
+                d_mode = m.additional_kwargs.get("display_mode")
+                if d_mode or raw_cards:
+                    resigned_cards: list[dict[str, Any]] = []
+                    for c in raw_cards:
+                        if not isinstance(c, dict):
+                            continue
+                        card_copy = dict(c)
+                        if card_copy.get("source_img_url"):
+                            card_copy["source_img_url"] = sign_file_url(
+                                str(card_copy["source_img_url"]),
+                                tenant_id=mem.tenant_id,
+                                user_id=mem.user_id,
+                            )
+                        resigned_cards.append(card_copy)
+                    item["display_mode"] = d_mode
+                    item["question_cards"] = resigned_cards
+            history_out.append(item)
+
         return {
             "session_id": mem.session_id,
             "exists": True,
@@ -512,12 +578,6 @@ class SessionMemoryStore:
                 "summary_text": mem.summary_text,
                 "boundary_strategy": "sliding_window_with_auto_summary",
             },
-            "history": [
-                {
-                    "role": "user" if isinstance(m, HumanMessage) else "assistant",
-                    "content": str(m.content),
-                }
-                for m in mem.messages
-            ],
+            "history": history_out,
             "updated_at": datetime.fromtimestamp(mem.updated_at, tz=timezone.utc).isoformat(),
         }

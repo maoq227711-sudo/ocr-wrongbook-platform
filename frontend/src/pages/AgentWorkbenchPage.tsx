@@ -18,7 +18,9 @@ import {
   loadStoredAgentConfig,
   loadUserAgentSessionId,
   newAgentSessionId,
+  restoreBubblesFromSnapshot,
   saveStoredAgentConfig,
+  shouldCommitSessionResponse,
   type ChatBubble,
   type StoredAgentConfig,
 } from "../components/agent/agentConfig";
@@ -71,6 +73,7 @@ export const AgentWorkbenchPage: React.FC = () => {
     const nextSid = loadUserAgentSessionId(currentUserId);
     if (activeSessionIdRef.current !== nextSid) {
       activeSessionIdRef.current = nextSid;
+      setSending(false);
       setSessionId(nextSid);
       setBubbles([]);
       setMemory(null);
@@ -110,11 +113,7 @@ export const AgentWorkbenchPage: React.FC = () => {
         if (hydrateBubbles && snap.exists && snap.history.length > 0) {
           setBubbles((prev) => {
             if (prev.length > 0) return prev;
-            return snap.history.map((h, idx) => ({
-              id: `restored-${targetSid}-${idx}`,
-              role: h.role === "user" ? "user" : "assistant",
-              content: h.content,
-            }));
+            return restoreBubblesFromSnapshot(targetSid, snap);
           });
         }
       } catch {
@@ -165,6 +164,7 @@ export const AgentWorkbenchPage: React.FC = () => {
       return;
     }
 
+    const requestSid = activeSessionIdRef.current;
     const userBubble: ChatBubble = {
       id: `u-${Date.now()}`,
       role: "user",
@@ -176,7 +176,7 @@ export const AgentWorkbenchPage: React.FC = () => {
     try {
       const res = await agentApi.chat({
         query: clean,
-        session_id: sessionId,
+        session_id: requestSid,
         mode: agentMode,
         ...(agentMode === "online"
           ? {
@@ -186,6 +186,10 @@ export const AgentWorkbenchPage: React.FC = () => {
             }
           : {}),
       });
+      // 防会话切换/新建竞态：若响应返回时已切到新会话，丢弃过期响应不污染当前界面
+      if (!shouldCommitSessionResponse(requestSid, activeSessionIdRef.current)) {
+        return;
+      }
       setBubbles((prev) => [
         ...prev,
         {
@@ -198,9 +202,13 @@ export const AgentWorkbenchPage: React.FC = () => {
       setMemory(res.memory_snapshot);
       loadRegistry(categoryFilter);
     } catch (err) {
-      message.error(err instanceof Error ? err.message : "Agent 对话调用失败");
+      if (shouldCommitSessionResponse(requestSid, activeSessionIdRef.current)) {
+        message.error(err instanceof Error ? err.message : "Agent 对话调用失败");
+      }
     } finally {
-      setSending(false);
+      if (shouldCommitSessionResponse(requestSid, activeSessionIdRef.current)) {
+        setSending(false);
+      }
     }
   };
 
@@ -290,6 +298,7 @@ export const AgentWorkbenchPage: React.FC = () => {
       await agentApi.clearMemory(sessionId);
       const nextSid = newAgentSessionId();
       activeSessionIdRef.current = nextSid;
+      setSending(false);
       try {
         sessionStorage.setItem(getAgentSessionStorageKey(currentUserId), nextSid);
       } catch {

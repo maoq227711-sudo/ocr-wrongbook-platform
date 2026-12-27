@@ -7,8 +7,10 @@
 """
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import lru_cache
+import hashlib
 import logging
 import re
 import threading
@@ -152,6 +154,14 @@ def _build_question_hit(row: WrongQuestion, score: float, tenant_id: str | None 
     }
 
 
+def _build_corpus_fingerprint(rows: list[WrongQuestion], docs: list[str]) -> str:
+    """基于稳定排序后的完整文档内容与图片路径计算 SHA-256 指纹，杜绝等长改写或标签改名命中脏缓存。"""
+    h = hashlib.sha256()
+    for row, doc in zip(rows, docs):
+        h.update(f"{row.id}|{row.source_img_url or ''}|{doc}\n".encode("utf-8", errors="ignore"))
+    return h.hexdigest()[:24]
+
+
 class BaseVectorRetriever(ABC):
     """可插拔向量检索策略抽象基类：统一本地 TF-IDF 轻量检索与在线稠密语义 Embedding 检索契约。"""
 
@@ -199,6 +209,8 @@ class TfidfLocalRetriever(BaseVectorRetriever):
         self._kb_vectorizer: TfidfVectorizer | None = None
         self._kb_matrix: np.ndarray | None = None
         self._kb_meta: list[dict[str, Any]] = []
+        self._user_tfidf_cache: OrderedDict[tuple[int, str, str], tuple[TfidfVectorizer, np.ndarray]] = OrderedDict()
+        self._user_cache_max_entries = 128
         self._total_queries = 0
         self._total_latency_ms = 0.0
 
@@ -388,20 +400,37 @@ class TfidfLocalRetriever(BaseVectorRetriever):
                 self._total_latency_ms += elapsed_ms
             return browse_hits, elapsed_ms
 
+        candidate_rows = sorted(candidate_rows, key=lambda r: r.id)
         docs = [
             f"{r.subject} {r.stem_text} {r.answer_text} {r.note_text} {' '.join(t.name for t in r.tags)}"
             for r in candidate_rows
         ]
+        corpus_fp = _build_corpus_fingerprint(candidate_rows, docs)
+        scope_key = f"{subject or ''}|img={int(want_images_only)}|ex={exclude_question_id or 0}"
+        cache_key = (user_id, scope_key, corpus_fp)
+
         search_query = " ".join(semantic_tokens) if (enable_intent_routing and semantic_tokens) else query
         try:
-            vec = TfidfVectorizer(
-                tokenizer=_tokenize_mixed,
-                token_pattern=None,
-                ngram_range=(1, 2),
-                sublinear_tf=True,
-                norm="l2",
-            )
-            doc_mat = vec.fit_transform(docs).toarray().astype(np.float32)
+            with self._lock:
+                cached = self._user_tfidf_cache.get(cache_key)
+                if cached is not None:
+                    self._user_tfidf_cache.move_to_end(cache_key)
+            if cached is not None:
+                vec, doc_mat = cached
+            else:
+                vec = TfidfVectorizer(
+                    tokenizer=_tokenize_mixed,
+                    token_pattern=None,
+                    ngram_range=(1, 2),
+                    sublinear_tf=True,
+                    norm="l2",
+                )
+                doc_mat = vec.fit_transform(docs).toarray().astype(np.float32)
+                with self._lock:
+                    self._user_tfidf_cache[cache_key] = (vec, doc_mat)
+                    self._user_tfidf_cache.move_to_end(cache_key)
+                    while len(self._user_tfidf_cache) > self._user_cache_max_entries:
+                        self._user_tfidf_cache.popitem(last=False)
             q_vec = vec.transform([search_query]).toarray().astype(np.float32)[0]
             scores = doc_mat @ q_vec
         except ValueError:
@@ -484,6 +513,8 @@ class OpenAICompatibleEmbeddingRetriever(BaseVectorRetriever):
         self._lock = threading.RLock()
         self._kb_matrix: np.ndarray | None = None
         self._kb_meta: list[dict[str, Any]] = []
+        self._user_dense_cache: OrderedDict[tuple[int, str, str], np.ndarray] = OrderedDict()
+        self._user_cache_max_entries = 64
         self._total_queries = 0
         self._total_latency_ms = 0.0
         self._fallback_count = 0
@@ -612,15 +643,124 @@ class OpenAICompatibleEmbeddingRetriever(BaseVectorRetriever):
         top_k: int = 3,
         enable_intent_routing: bool = True,
     ) -> tuple[list[dict[str, Any]], float]:
-        return self._fallback.search_user_questions(
-            db=db,
-            user_id=user_id,
-            query=query,
-            subject=subject,
-            exclude_question_id=exclude_question_id,
-            top_k=top_k,
-            enable_intent_routing=enable_intent_routing,
-        )
+        """在指定用户错题库中执行在线稠密语义 Embedding 检索（带语料指纹缓存，异常平滑回退本地 TF-IDF）。"""
+        t0 = time.perf_counter()
+        stmt = select(WrongQuestion).where(WrongQuestion.user_id == user_id)
+        if subject:
+            aliases = get_subject_aliases(subject)
+            stmt = stmt.where(WrongQuestion.subject.in_(aliases))
+        rows = list(db.scalars(stmt).all())
+        if exclude_question_id is not None:
+            rows = [r for r in rows if r.id != exclude_question_id]
+
+        if not rows or not (query or "").strip():
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            with self._lock:
+                self._total_queries += 1
+                self._total_latency_ms += elapsed_ms
+            return [], elapsed_ms
+
+        if enable_intent_routing:
+            want_images_only = any(kw in query for kw in _IMAGE_ONLY_KEYWORDS)
+            want_latest = any(kw in query for kw in _LATEST_KEYWORDS)
+            broad_browse = want_images_only or any(kw in query for kw in _BROAD_BROWSE_KEYWORDS)
+            semantic_tokens = _extract_semantic_tokens(
+                query, subject=subject, want_images_only=want_images_only
+            )
+            candidate_rows = [r for r in rows if r.source_img_url] if want_images_only else rows
+        else:
+            want_images_only = False
+            want_latest = False
+            broad_browse = False
+            semantic_tokens = []
+            candidate_rows = rows
+
+        if not candidate_rows:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            with self._lock:
+                self._total_queries += 1
+                self._total_latency_ms += elapsed_ms
+            return [], elapsed_ms
+
+        owner = db.get(User, user_id)
+        owner_tid = get_user_tenant_id(owner) if owner is not None else "default"
+
+        if enable_intent_routing and broad_browse and not semantic_tokens:
+            ordered_rows = sorted(
+                candidate_rows,
+                key=lambda r: (r.created_at, r.id) if want_latest else (r.updated_at or r.created_at, r.id),
+                reverse=True,
+            )
+            browse_hits = [_build_question_hit(row, 1.0, tenant_id=owner_tid) for row in ordered_rows[:top_k]]
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            with self._lock:
+                self._total_queries += 1
+                self._total_latency_ms += elapsed_ms
+            return browse_hits, elapsed_ms
+
+        candidate_rows = sorted(candidate_rows, key=lambda r: r.id)
+        docs = [
+            f"{r.subject} {r.stem_text} {r.answer_text} {r.note_text} {' '.join(t.name for t in r.tags)}"
+            for r in candidate_rows
+        ]
+        corpus_fp = _build_corpus_fingerprint(candidate_rows, docs)
+        scope_key = f"{subject or ''}|img={int(want_images_only)}|ex={exclude_question_id or 0}"
+        cache_key = (user_id, scope_key, corpus_fp)
+        search_query = " ".join(semantic_tokens) if (enable_intent_routing and semantic_tokens) else query
+
+        try:
+            with self._lock:
+                doc_mat = self._user_dense_cache.get(cache_key)
+                if doc_mat is not None:
+                    self._user_dense_cache.move_to_end(cache_key)
+            if doc_mat is None:
+                doc_mat = self._embed_texts(docs)
+                with self._lock:
+                    self._user_dense_cache[cache_key] = doc_mat
+                    self._user_dense_cache.move_to_end(cache_key)
+                    while len(self._user_dense_cache) > self._user_cache_max_entries:
+                        self._user_dense_cache.popitem(last=False)
+
+            q_mat = self._embed_texts([search_query])
+            if q_mat.shape[1] != doc_mat.shape[1]:
+                raise ValueError("错题查询向量与索引向量维度不一致")
+            scores = (doc_mat @ q_mat[0]).astype(np.float32)
+
+            ranked: list[dict[str, Any]] = []
+            for row, raw_score in zip(candidate_rows, scores):
+                s_val = max(0.0, min(1.0, float(raw_score)))
+                if s_val < 0.05:
+                    continue
+                ranked.append(_build_question_hit(row, round(min(s_val, 0.9999), 4), tenant_id=owner_tid))
+
+            if enable_intent_routing and not ranked and (subject is not None or broad_browse):
+                fallback_rows = sorted(
+                    candidate_rows,
+                    key=lambda r: (r.created_at, r.id) if want_latest else (r.wrong_count, r.updated_at or r.created_at, r.id),
+                    reverse=True,
+                )[:top_k]
+                for row in fallback_rows:
+                    ranked.append(_build_question_hit(row, 0.15, tenant_id=owner_tid))
+
+            ranked.sort(key=lambda x: x["score"], reverse=True)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            with self._lock:
+                self._total_queries += 1
+                self._total_latency_ms += elapsed_ms
+            return ranked[:top_k], elapsed_ms
+        except Exception as exc:
+            logger.warning("在线 Embedding 错题检索失败，自动回退至本地 TF-IDF 检索器: %s", exc)
+            with self._lock:
+                self._fallback_count += 1
+            return self._fallback.search_user_questions(
+                db=db,
+                user_id=user_id,
+                query=query,
+                subject=subject,
+                exclude_question_id=exclude_question_id,
+                top_k=top_k,
+                enable_intent_routing=enable_intent_routing,
+            )
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

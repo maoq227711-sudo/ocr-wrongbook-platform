@@ -501,3 +501,136 @@ def stream_ai_followup_chat(
         time.sleep(0.015)
     yield _sse({"done": True, "mode": "offline_rule"})
 
+
+async def astream_ai_followup_chat(
+    subject: str,
+    stem_text: str,
+    user_question: str,
+    history: list[dict] | None = None,
+    mode: str = "offline",
+    custom_api_key: str | None = None,
+    custom_api_base: str | None = None,
+    custom_model: str | None = None,
+    image_bytes: bytes | None = None,
+):
+    """异步 SSE 流式多轮 AI 追问生成器：采用 httpx.AsyncClient 非阻塞推送，避免占满 FastAPI 同步线程池。"""
+    import asyncio
+
+    def _sse(payload: dict) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    settings = get_settings()
+    use_custom = mode == "custom_api" and bool((custom_api_key or "").strip())
+    use_server_llm = mode == "auto" and bool(settings.ENABLE_LLM_HELPER and settings.LLM_API_KEY)
+
+    if use_custom or use_server_llm:
+        api_key = (custom_api_key or "").strip() if use_custom else settings.LLM_API_KEY
+        api_base = (custom_api_base or "").strip() or settings.LLM_API_BASE
+        model = (custom_model or "").strip() or settings.LLM_MODEL
+        try:
+            safe_base = _validate_api_base(api_base)
+            url = f"{safe_base}/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+            system_msg = (
+                f"你是一位精通【{subject}】的高校辅导老师，正在针对一道错题为学生答疑。"
+                "请用简洁清晰、循循善诱的中文回答学生的追问，数学公式使用 $...$ LaTeX 语法。"
+            )
+            messages: list[dict] = [{"role": "system", "content": system_msg}]
+            first_text = f"当前错题题干参考：\n{stem_text}"
+            if image_bytes:
+                b64 = base64.b64encode(image_bytes).decode("ascii")
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": first_text},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                        ],
+                    }
+                )
+            else:
+                messages.append({"role": "user", "content": first_text})
+
+            for h in (history or [])[-6:]:
+                role = "assistant" if h.get("role") == "assistant" else "user"
+                content = str(h.get("content") or "").strip()
+                if content:
+                    messages.append({"role": role, "content": content})
+            messages.append({"role": "user", "content": user_question.strip()})
+
+            async def _astream_req(msg_list: list[dict]):
+                payload = {"model": model, "messages": msg_list, "temperature": 0.3, "stream": True}
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                        resp.raise_for_status()
+                        async for line in resp.aiter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            raw_chunk = line[len("data:") :].strip()
+                            if raw_chunk == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(raw_chunk)
+                                delta = obj.get("choices", [{}])[0].get("delta", {}).get("content")
+                                if delta:
+                                    yield _sse({"delta": str(delta)})
+                            except Exception:
+                                continue
+
+            try:
+                async for item in _astream_req(messages):
+                    yield item
+            except httpx.HTTPStatusError as exc:
+                if image_bytes and exc.response.status_code in {400, 404, 415, 422}:
+                    messages[1] = {"role": "user", "content": first_text}
+                    async for item in _astream_req(messages):
+                        yield item
+                else:
+                    raise
+            yield _sse({"done": True, "mode": "llm"})
+            return
+        except Exception as exc:
+            yield _sse({"error": f"在线流式调用失败：{exc}"})
+            yield _sse({"done": True, "mode": "error"})
+            return
+
+    diag = _run_offline_rule_engine(subject=subject, stem_text=stem_text, available_tags=[])
+    q_low = user_question.lower()
+    if any(k in q_low for k in ("为什么", "原因", "区别", "比较", "哪个好")):
+        reply = (
+            f"针对你的追问，结合【{diag['matched_rule_title']}】：\n\n"
+            f"1. **为什么优先选「{diag['best_method']['name']}」**：{diag['best_method']['reason']}\n\n"
+            f"2. **常见混淆与易错陷阱**：{diag['error_diagnosis']}\n\n"
+            f"3. **对比其他思路**："
+            + "；".join(f"「{m['name']}」适用于{m['when_to_use']}" for m in diag["available_methods"])
+        )
+    elif any(k in q_low for k in ("步骤", "怎么算", "详细", "怎么做", "推导")):
+        reply = (
+            f"【{diag['matched_rule_title']} · 分步拆解】\n\n"
+            f"{diag['best_method']['steps']}\n\n"
+            f"⚠️ 关键避坑点：{diag['error_diagnosis']}"
+        )
+    elif any(k in q_low for k in ("口诀", "记", "背", "考点", "复习")):
+        reply = (
+            f"【考前速记与知识点关联】\n\n"
+            f"- 必背核心考点：{'、'.join(diag['associated_knowledge'])}\n"
+            f"- 自检口诀：{diag['transfer_tip']}\n"
+            f"- 避坑提醒：{diag['error_diagnosis']}"
+        )
+    else:
+        reply = (
+            f"【离线知识库追问回复 · {diag['matched_rule_title']}】\n\n"
+            f"建议先沿最优路径「{diag['best_method']['name']}」切入：{diag['best_method']['steps']}\n\n"
+            f"易错提醒：{diag['error_diagnosis']}\n\n"
+            "（提示：若需针对某一行具体代数变形进行自由问答，可在上方切换「使用我自己的 API Key」开启真视觉大模型流式对话。）"
+        )
+
+    chunk_size = 14
+    for i in range(0, len(reply), chunk_size):
+        yield _sse({"delta": reply[i : i + chunk_size]})
+        await asyncio.sleep(0.015)
+    yield _sse({"done": True, "mode": "offline_rule"})
+

@@ -263,6 +263,8 @@ export interface ClassTopErrorItem {
 export interface AiChatMessage {
   role: "user" | "assistant";
   content: string;
+  display_mode?: "cards_only" | "cards_with_analysis" | "text_only";
+  question_cards?: AgentQuestionCard[];
 }
 
 export interface AgentToolSpec {

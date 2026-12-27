@@ -1,6 +1,6 @@
 /** AI Agent 工作台配置、模型预设与按用户隔离会话存储纯工具（与 AiAssistantModal 共享 localStorage 配置） */
 
-import type { AgentChatResponse } from "../../types";
+import type { AgentChatResponse, AgentMemorySnapshot } from "../../types";
 
 export const AGENT_CONFIG_STORAGE_KEY = "ocr_wrongbook_ai_user_config";
 export const AGENT_SESSION_KEY_PREFIX = "ocr_wrongbook_agent_session_";
@@ -151,4 +151,47 @@ export function loadUserAgentSessionId(userId?: number | null): string {
   } catch {
     return newAgentSessionId();
   }
+}
+
+export function shouldCommitSessionResponse(
+  requestSessionId: string,
+  activeSessionId: string
+): boolean {
+  return Boolean(requestSessionId) && requestSessionId === activeSessionId;
+}
+
+export function restoreBubblesFromSnapshot(
+  targetSid: string,
+  snap: AgentMemorySnapshot
+): ChatBubble[] {
+  if (!snap.exists || !snap.history.length) {
+    return [];
+  }
+  return snap.history.map((h, idx) => {
+    const isAssistant = h.role !== "user";
+    const cards = Array.isArray(h.question_cards) ? h.question_cards : [];
+    const hasCardMeta = isAssistant && (cards.length > 0 || Boolean(h.display_mode));
+    return {
+      id: `restored-${targetSid}-${idx}`,
+      role: h.role === "user" ? "user" : "assistant",
+      content: h.content,
+      ...(hasCardMeta
+        ? {
+            meta: {
+              trace_id: `restored-${targetSid}-${idx}`,
+              session_id: targetSid,
+              mode: "offline",
+              display_mode: h.display_mode || (cards.length > 0 ? "cards_with_analysis" : "text_only"),
+              answer: h.content,
+              used_memory: true,
+              steps: [],
+              citations: [],
+              question_cards: cards,
+              memory_snapshot: snap,
+              total_latency_ms: 0,
+            },
+          }
+        : {}),
+    };
+  });
 }

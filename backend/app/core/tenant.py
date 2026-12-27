@@ -1,15 +1,18 @@
 """多租户实体管理、强隔离作用域防线与动态资源配额模块（支持 SQLite 外键 + PostgreSQL 可选 RLS）。"""
 
-from contextvars import ContextVar
-from datetime import datetime, timedelta
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from datetime import timedelta
 import logging
 import re
-from typing import Any
+import threading
+from typing import Any, Iterator
 
 from sqlalchemy import event, func, select, text
 from sqlalchemy.orm import Session
 
-from app.core.response import BusinessException, ERR_FORBIDDEN
+from app.core.response import BusinessException, ERR_FORBIDDEN, ERR_INTERNAL, ERR_VALIDATION
+from app.core.time_utils import utcnow_naive
 from app.models.ocr_task import OcrTask
 from app.models.paper import ExamPaper
 from app.models.tenant import DEFAULT_DAILY_OCR_QUOTA, DEFAULT_MAX_PAPERS_PER_USER, Tenant
@@ -22,13 +25,31 @@ TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$")
 # 请求级 PostgreSQL RLS 上下文：(tenant_id, is_admin_bypass)，保障单请求内多次 commit() 开启新事务时自动重设
 _PG_RLS_CONTEXT: ContextVar[tuple[str, bool] | None] = ContextVar("pg_rls_context", default=None)
 
+# 本地单机/SQLite 模式下的固定分片互斥锁池，零内存泄漏且永不因清理引发锁对象分裂
+_QUOTA_LOCK_STRIPE_COUNT = 256
+_QUOTA_LOCK_STRIPES: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(_QUOTA_LOCK_STRIPE_COUNT))
 
-def normalize_tenant_id(raw: str | None) -> str:
-    """规范化租户标识（仅允许字母、数字、下划线与短横线，默认回落至 default）。"""
+
+@contextmanager
+def acquire_user_quota_lock(user_id: int) -> Iterator[None]:
+    """按用户 ID 固定分片串行化配额校验与写入窗口，阻断同进程高并发穿透。"""
+    lock = _QUOTA_LOCK_STRIPES[abs(int(user_id)) % _QUOTA_LOCK_STRIPE_COUNT]
+    with lock:
+        yield
+
+
+def normalize_tenant_id(raw: str | None, *, strict: bool = False) -> str:
+    """规范化租户标识（strict=True 时对非法字符直接 400 拒绝，避免静默归并至 default）。"""
     cleaned = (raw or "").strip().lower()
     if not cleaned:
         return "default"
     if not TENANT_ID_RE.match(cleaned):
+        if strict:
+            raise BusinessException(
+                "租户标识格式非法，仅允许 1~63 位字母、数字、下划线与短横线且须以字母或数字开头",
+                code=ERR_VALIDATION,
+                http_status=400,
+            )
         return "default"
     return cleaned
 
@@ -94,7 +115,7 @@ def _apply_pg_rls_vars(connection: Any, tenant_id: str, is_admin: bool) -> None:
 
 @event.listens_for(Session, "after_begin")
 def _reapply_pg_tenant_context_on_new_tx(_session: Session, _transaction: Any, connection: Any) -> None:
-    """在单请求内 commit() 后开启新事务时，自动续设 PostgreSQL RLS 事务级上下文防失效。"""
+    """在单请求内 commit() 后开启新事务时，自动续设 PostgreSQL RLS 事务级上下文（Fail-Closed）。"""
     if connection.dialect.name != "postgresql":
         return
     ctx = _PG_RLS_CONTEXT.get()
@@ -104,28 +125,58 @@ def _reapply_pg_tenant_context_on_new_tx(_session: Session, _transaction: Any, c
     try:
         _apply_pg_rls_vars(connection, tid, is_admin)
     except Exception as exc:
-        logger.warning("新事务续设 PostgreSQL RLS 租户上下文失败: %s", exc)
+        logger.error("新事务续设 PostgreSQL RLS 租户上下文失败（Fail-Closed 阻断）: %s", exc)
+        raise BusinessException(
+            "数据库多租户隔离上下文续设失败，已安全阻断请求",
+            code=ERR_INTERNAL,
+            http_status=500,
+        ) from exc
 
 
-def set_pg_tenant_context(db: Session, tenant_id: str, is_admin: bool = False) -> None:
-    """在 PostgreSQL 会话中设置事务级 RLS 上下文（管理员启用 app.rls_bypass=on，SQLite 下自动跳过）。"""
+def set_pg_tenant_context(
+    db: Session,
+    tenant_id: str,
+    is_admin: bool = False,
+) -> Token[tuple[str, bool] | None]:
+    """在 PostgreSQL 会话中设置事务级 RLS 上下文（Fail-Closed：PG 设置失败立即阻断；SQLite 仅记录上下文）。"""
     tid = normalize_tenant_id(tenant_id)
-    _PG_RLS_CONTEXT.set((tid, bool(is_admin)))
+    token = _PG_RLS_CONTEXT.set((tid, bool(is_admin)))
     bind = db.get_bind()
     if bind is None or bind.dialect.name != "postgresql":
-        return
+        return token
     try:
         _apply_pg_rls_vars(db, tid, bool(is_admin))
     except Exception as exc:
-        logger.warning("设置 PostgreSQL RLS 租户上下文失败（不影响逻辑隔离）: %s", exc)
+        _PG_RLS_CONTEXT.reset(token)
+        logger.error("设置 PostgreSQL RLS 租户上下文失败（Fail-Closed 阻断）: %s", exc)
+        raise BusinessException(
+            "数据库多租户隔离上下文初始化失败，已安全阻断请求",
+            code=ERR_INTERNAL,
+            http_status=500,
+        ) from exc
+    return token
+
+
+def reset_pg_tenant_context(token: Token[tuple[str, bool] | None] | None = None) -> None:
+    """在请求结束或异常退出时强制清理 PostgreSQL RLS 上下文，杜绝线程池复用串号。"""
+    if token is not None:
+        try:
+            _PG_RLS_CONTEXT.reset(token)
+            return
+        except ValueError:
+            pass
+    _PG_RLS_CONTEXT.set(None)
 
 
 def check_paper_quota(db: Session, user: User) -> None:
-    """按 tenants 实体表动态配额校验当前用户试卷上传上限，防止单租户异常写入耗尽磁盘。"""
+    """按 tenants 实体表动态配额校验当前用户试卷上传上限（PostgreSQL 启用用户行锁防并发穿透）。"""
     if user.role == "admin":
         return
     tid = get_user_tenant_id(user)
     tenant = assert_tenant_active(db, tid, auto_create=True)
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        db.execute(select(User.id).where(User.id == user.id).with_for_update())
     max_papers = int(tenant.max_papers_per_user) if tenant is not None else DEFAULT_MAX_PAPERS_PER_USER
     count = int(db.scalar(select(func.count(ExamPaper.id)).where(ExamPaper.user_id == user.id)) or 0)
     if count >= max_papers:
@@ -140,7 +191,7 @@ def get_tenant_quota_snapshot(db: Session, user: User) -> dict[str, Any]:
     """汇总当前登录用户所属租户的实体状态、隔离模式与动态配额使用情况（供监控台展示）。"""
     tenant_id = get_user_tenant_id(user)
     tenant = ensure_tenant_exists(db, tenant_id)
-    since_24h = datetime.utcnow() - timedelta(hours=24)
+    since_24h = utcnow_naive() - timedelta(hours=24)
 
     tenant_users = int(db.scalar(select(func.count(User.id)).where(User.tenant_id == tenant_id)) or 0)
     user_papers = int(db.scalar(select(func.count(ExamPaper.id)).where(ExamPaper.user_id == user.id)) or 0)

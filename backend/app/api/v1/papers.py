@@ -18,7 +18,7 @@ from app.core.response import (
     ok,
 )
 from app.core.security import assert_owner_or_admin, get_current_user, sign_file_url
-from app.core.tenant import get_user_tenant_id
+from app.core.tenant import acquire_user_quota_lock, check_paper_quota, get_user_tenant_id
 from app.infra.database import get_db
 from app.infra.storage import StorageBackend, get_storage
 from app.models.ocr_task import OcrTask
@@ -169,33 +169,35 @@ def upload_paper(
     pages_meta: list[dict] = []
 
     try:
-        if file_type == "pdf":
-            orig_name_saved, orig_url = storage.save_bytes("papers", raw_bytes, "pdf")
-            saved_objects.append(("papers", orig_name_saved))
-            for idx, (png_bytes, w, h) in enumerate(rendered_pages, start=1):
-                p_name, page_url = storage.save_bytes("papers", png_bytes, "png")
+        with acquire_user_quota_lock(current_user.id):
+            check_paper_quota(db, current_user)
+            if file_type == "pdf":
+                orig_name_saved, orig_url = storage.save_bytes("papers", raw_bytes, "pdf")
+                saved_objects.append(("papers", orig_name_saved))
+                for idx, (png_bytes, w, h) in enumerate(rendered_pages, start=1):
+                    p_name, page_url = storage.save_bytes("papers", png_bytes, "png")
+                    saved_objects.append(("papers", p_name))
+                    pages_meta.append({"page_no": idx, "img_url": page_url, "width": w, "height": h})
+            else:
+                png_bytes, w, h = rendered_pages[0]
+                p_name, orig_url = storage.save_bytes("papers", png_bytes, "png")
                 saved_objects.append(("papers", p_name))
-                pages_meta.append({"page_no": idx, "img_url": page_url, "width": w, "height": h})
-        else:
-            png_bytes, w, h = rendered_pages[0]
-            p_name, orig_url = storage.save_bytes("papers", png_bytes, "png")
-            saved_objects.append(("papers", p_name))
-            pages_meta.append({"page_no": 1, "img_url": orig_url, "width": w, "height": h})
+                pages_meta.append({"page_no": 1, "img_url": orig_url, "width": w, "height": h})
 
-        clean_title = title.strip() or Path(orig_name).stem or "未命名试卷"
-        paper = ExamPaper(
-            user_id=current_user.id,
-            title=clean_title[:200],
-            subject=clean_subject[:64],
-            file_url=orig_url,
-            file_type=file_type,
-            page_count=len(pages_meta),
-            pages_json=pages_meta,
-            status="READY",
-        )
-        db.add(paper)
-        db.commit()
-        db.refresh(paper)
+            clean_title = title.strip() or Path(orig_name).stem or "未命名试卷"
+            paper = ExamPaper(
+                user_id=current_user.id,
+                title=clean_title[:200],
+                subject=clean_subject[:64],
+                file_url=orig_url,
+                file_type=file_type,
+                page_count=len(pages_meta),
+                pages_json=pages_meta,
+                status="READY",
+            )
+            db.add(paper)
+            db.commit()
+            db.refresh(paper)
     except Exception:
         db.rollback()
         for cat, fname in saved_objects:

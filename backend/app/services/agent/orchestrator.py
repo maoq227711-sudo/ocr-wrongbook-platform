@@ -225,7 +225,13 @@ class WrongbookLangChainAgent:
             user_id=user.id,
             session_id=sid,
             user_msg=HumanMessage(content=clean_q),
-            ai_msg=AIMessage(content=answer),
+            ai_msg=AIMessage(
+                content=answer,
+                additional_kwargs={
+                    "display_mode": display_mode,
+                    "question_cards": question_cards,
+                },
+            ),
             entity_updates=entity_updates,
             request_seq=start_seq,
         )

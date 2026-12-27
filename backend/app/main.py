@@ -11,8 +11,9 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.v1.metrics import assert_prometheus_scrape_allowed
 from app.api.v1.router import api_router
@@ -26,23 +27,55 @@ from app.core.response import (
     ERR_VALIDATION,
 )
 from app.core.security import bearer_scheme
+from app.core.tenant import reset_pg_tenant_context
 from app.infra.cache import get_cache
 from app.infra.task_queue import LocalThreadQueue, get_task_queue
 
 logger = logging.getLogger(__name__)
 
 
-class EdgeStaticCacheMiddleware(BaseHTTPMiddleware):
-    """静态资源边缘/CDN 缓存响应头中间件：带内容哈希的 /assets/* 启用 1 年强缓存，HTML 禁用强缓存。"""
+class PgTenantContextResetMiddleware:
+    """纯 ASGI 请求级租户上下文清理中间件：无论请求正常返回或抛出异常，确保结束后复位 ContextVar 防串号。"""
 
-    async def dispatch(self, request: Request, call_next):
-        response = await call_next(request)
-        path = request.url.path
-        if path.startswith("/assets/") and response.status_code == 200:
-            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-        elif not path.startswith("/api/") and response.headers.get("content-type", "").startswith("text/html"):
-            response.headers["Cache-Control"] = "no-cache, must-revalidate"
-        return response
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        reset_pg_tenant_context()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_pg_tenant_context()
+
+
+class EdgeStaticCacheMiddleware:
+    """纯 ASGI 静态资源边缘/CDN 缓存响应头中间件：避免 BaseHTTPMiddleware 对 SSE 流式响应与上下文传播的副作用。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+
+        async def send_wrapper(message: Message) -> None:
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 200))
+                headers = MutableHeaders(scope=message)
+                content_type = (headers.get("content-type") or "").lower()
+                if path.startswith("/assets/") and status_code == 200:
+                    headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                elif not path.startswith("/api/") and content_type.startswith("text/html"):
+                    headers["Cache-Control"] = "no-cache, must-revalidate"
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
 @asynccontextmanager
@@ -53,8 +86,8 @@ async def _app_lifespan(_app: FastAPI):
         queue = get_task_queue()
         if isinstance(queue, LocalThreadQueue):
             queue.shutdown()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("应用退出关闭本地任务线程池时发生异常: %s", exc)
 
 
 def create_app() -> FastAPI:
@@ -65,20 +98,16 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.APP_NAME,
         description="基于轻量 OCR（RapidOCR / ONNX Runtime）的试卷识别与错题归集辅助平台后端服务",
-        version="1.2.0",
+        version="1.7.0",
         docs_url="/docs",
         redoc_url="/redoc",
         lifespan=_app_lifespan,
     )
 
-    # 全链路观测中间件（注入 X-Request-ID / X-Response-Time-Ms 并采集 QPS/P95）
-    app.add_middleware(ObservabilityMiddleware)
-
-    # 静态资源边缘缓存策略与 GZip 传输压缩（减小 API JSON 与前端 Bundle 带宽约 65%~75%）
-    app.add_middleware(EdgeStaticCacheMiddleware)
+    # FastAPI 中间件后注册位于最外层；按 内 -> 外 顺序注册确保可观测层包裹全链路
+    app.add_middleware(PgTenantContextResetMiddleware)
     app.add_middleware(GZipMiddleware, minimum_size=500)
-
-    # 跨域配置
+    app.add_middleware(EdgeStaticCacheMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
@@ -86,6 +115,8 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # 最外层全链路观测中间件（注入 X-Request-ID / X-Response-Time-Ms 并统计含外层中间件在内的完整耗时）
+    app.add_middleware(ObservabilityMiddleware)
 
     # 业务异常统一转换
     @app.exception_handler(BusinessException)

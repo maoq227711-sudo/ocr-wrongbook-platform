@@ -80,7 +80,7 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
     if existing is not None:
         raise BusinessException("该用户名已被占用，请更换后重试", code=ERR_CONFLICT, http_status=409)
 
-    tid = normalize_tenant_id(payload.tenant_id)
+    tid = normalize_tenant_id(payload.tenant_id, strict=True)
     assert_tenant_active(db, tid, auto_create=False)
     ensure_tenant_exists(db, tid)
 

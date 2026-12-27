@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, Table, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.core.time_utils import utcnow_naive
 from app.infra.database import Base
 
 # 错题与知识点标签多对多关联表
@@ -37,16 +38,16 @@ class WrongQuestion(Base):
     answer_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     error_reason: Mapped[str] = mapped_column(String(64), nullable=False, default="concept_unclear")
     note_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    source_img_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    source_img_url: Mapped[str | None] = mapped_column(String(500), nullable=True, index=True)
     mastery_level: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     wrong_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     review_stage: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     next_review_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=lambda: datetime.utcnow() + timedelta(days=1)
+        DateTime, nullable=False, default=lambda: utcnow_naive() + timedelta(days=1)
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_naive)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime, nullable=False, default=utcnow_naive, onupdate=utcnow_naive
     )
 
     user = relationship("User", back_populates="wrong_questions")

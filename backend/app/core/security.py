@@ -231,3 +231,31 @@ def assert_owner_or_admin(resource_user_id: int, current_user: User) -> None:
         return
     if resource_user_id != current_user.id:
         raise BusinessException("无权访问或修改其他用户的数据", code=ERR_FORBIDDEN, http_status=403)
+
+
+def assert_same_tenant_or_admin(owner_tenant_id: str | None, current_user: User) -> None:
+    """强制同租户隔离校验：管理员放行，其余角色严格限定在本人所属租户内。"""
+    if current_user.role == "admin":
+        return
+    from app.core.tenant import get_user_tenant_id, normalize_tenant_id
+
+    if not owner_tenant_id or normalize_tenant_id(owner_tenant_id) != get_user_tenant_id(current_user):
+        raise BusinessException("禁止跨租户访问其他学校或组织的数据", code=ERR_FORBIDDEN, http_status=403)
+
+
+def assert_question_read_access(question: object, current_user: User) -> None:
+    """统一错题只读访问守卫：管理员全局放行、学生仅本人、教师严格限定同租户。"""
+    if current_user.role == "admin":
+        return
+    owner_id = getattr(question, "user_id", None)
+    if owner_id == current_user.id:
+        return
+    if current_user.role == "teacher":
+        owner = getattr(question, "user", None)
+        if owner is None:
+            raise BusinessException("无法确认错题所属租户，已拒绝跨用户访问", code=ERR_FORBIDDEN, http_status=403)
+        from app.core.tenant import get_user_tenant_id
+
+        assert_same_tenant_or_admin(get_user_tenant_id(owner), current_user)
+        return
+    raise BusinessException("无权访问或修改其他用户的数据", code=ERR_FORBIDDEN, http_status=403)
