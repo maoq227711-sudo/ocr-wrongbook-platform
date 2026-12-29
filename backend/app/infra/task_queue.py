@@ -7,6 +7,8 @@ from datetime import datetime
 from functools import lru_cache
 
 from app.core.config import get_settings
+from app.core.tenant import pg_worker_bypass_context
+from app.core.time_utils import utcnow_naive
 from app.infra.database import SessionLocal
 from app.infra.storage import StorageBackend, get_storage
 from app.models.ocr_task import OcrTask
@@ -22,26 +24,32 @@ def process_ocr_task(task_id: int) -> None:
     storage = get_storage()
 
     with SessionLocal() as db:
-        task = db.get(OcrTask, task_id)
-        if task is None:
-            logger.warning("OCR 任务不存在，跳过执行: task_id=%s", task_id)
-            return
+        with pg_worker_bypass_context(db):
+            task = db.get(OcrTask, task_id)
+            if task is None:
+                logger.warning("OCR 任务不存在，跳过执行: task_id=%s", task_id)
+                return
 
-        # 切换到处理中状态
-        task.status = "PROCESSING"
-        task.error_message = None
-        task.updated_at = datetime.utcnow()
-        db.commit()
+            # 切换到处理中状态
+            task.status = "PROCESSING"
+            task.error_message = None
+            task.updated_at = utcnow_naive()
+            db.commit()
 
         try:
-            paper = db.get(ExamPaper, task.paper_id)
-            if paper is None:
-                raise ValueError(f"关联试卷不存在: paper_id={task.paper_id}")
+            with pg_worker_bypass_context(db):
+                paper = db.get(ExamPaper, task.paper_id)
+                if paper is None:
+                    raise ValueError(f"关联试卷不存在: paper_id={task.paper_id}")
+                pages = paper.pages_json or []
+                page_no = task.page_no
+                crop_box_json = task.crop_box_json
+                preprocess_options_json = task.preprocess_options_json
+                formula_enabled = task.formula_enabled
 
-            pages = paper.pages_json or []
-            page_entry = next((p for p in pages if int(p.get("page_no", 1)) == task.page_no), None)
+            page_entry = next((p for p in pages if int(p.get("page_no", 1)) == page_no), None)
             if page_entry is None:
-                raise ValueError(f"试卷第 {task.page_no} 页图片不存在")
+                raise ValueError(f"试卷第 {page_no} 页图片不存在")
 
             parsed = StorageBackend.parse_api_url(page_entry.get("img_url"))
             if parsed is None:
@@ -51,9 +59,9 @@ def process_ocr_task(task_id: int) -> None:
 
             result = run_ocr_on_bytes(
                 page_img_bytes=page_bytes,
-                crop_box=task.crop_box_json,
-                preprocess_options=task.preprocess_options_json,
-                enable_formula=task.formula_enabled,
+                crop_box=crop_box_json,
+                preprocess_options=preprocess_options_json,
+                enable_formula=formula_enabled,
             )
 
             cropped_name, cropped_url = storage.save_bytes("crops", result.cropped_png, "png")
@@ -61,36 +69,38 @@ def process_ocr_task(task_id: int) -> None:
             pre_name, preprocessed_url = storage.save_bytes("preprocessed", result.preprocessed_png, "png")
             saved_objects.append(("preprocessed", pre_name))
 
-            # 重新确认任务在推理期间未被并发删除
-            fresh_task = db.get(OcrTask, task_id)
-            if fresh_task is None:
-                for cat, fname in saved_objects:
-                    storage.delete(cat, fname)
-                return
+            with pg_worker_bypass_context(db):
+                # 重新确认任务在推理期间未被并发删除
+                fresh_task = db.get(OcrTask, task_id)
+                if fresh_task is None:
+                    for cat, fname in saved_objects:
+                        storage.delete(cat, fname)
+                    return
 
-            fresh_task.cropped_img_url = cropped_url
-            fresh_task.preprocessed_img_url = preprocessed_url
-            fresh_task.raw_ocr_json = result.raw_ocr_json
-            fresh_task.avg_confidence = result.avg_confidence
-            fresh_task.preprocess_ms = result.preprocess_ms
-            fresh_task.ocr_ms = result.ocr_ms
-            fresh_task.latency_ms = result.latency_ms
-            fresh_task.status = "SUCCESS"
-            fresh_task.error_message = None
-            fresh_task.updated_at = datetime.utcnow()
-            db.commit()
+                fresh_task.cropped_img_url = cropped_url
+                fresh_task.preprocessed_img_url = preprocessed_url
+                fresh_task.raw_ocr_json = result.raw_ocr_json
+                fresh_task.avg_confidence = result.avg_confidence
+                fresh_task.preprocess_ms = result.preprocess_ms
+                fresh_task.ocr_ms = result.ocr_ms
+                fresh_task.latency_ms = result.latency_ms
+                fresh_task.status = "SUCCESS"
+                fresh_task.error_message = None
+                fresh_task.updated_at = utcnow_naive()
+                db.commit()
         except Exception as exc:
             logger.exception("OCR 任务执行失败 task_id=%s: %s", task_id, exc)
             db.rollback()
             # 清理本次失败产生的孤儿对象文件
             for cat, fname in saved_objects:
                 storage.delete(cat, fname)
-            failed_task = db.get(OcrTask, task_id)
-            if failed_task is not None:
-                failed_task.status = "FAILED"
-                failed_task.error_message = str(exc)[:1000]
-                failed_task.updated_at = datetime.utcnow()
-                db.commit()
+            with pg_worker_bypass_context(db):
+                failed_task = db.get(OcrTask, task_id)
+                if failed_task is not None:
+                    failed_task.status = "FAILED"
+                    failed_task.error_message = str(exc)[:1000]
+                    failed_task.updated_at = utcnow_naive()
+                    db.commit()
 
 
 class TaskQueue(ABC):

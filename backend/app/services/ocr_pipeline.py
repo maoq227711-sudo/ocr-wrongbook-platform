@@ -1,5 +1,6 @@
 """轻量 OCR 端到端识别引擎：RapidOCR（ONNX Runtime）推理、行聚合选项排版与可选公式插件。"""
 
+import base64
 import hashlib
 import json
 import re
@@ -233,9 +234,11 @@ def run_ocr_on_bytes(
         total_ms = int(round((time.perf_counter() - total_start) * 1000))
         cached_raw = dict(cached_ocr["raw_ocr_json"])
         cached_raw["cache_hit"] = True
+        pre_b64 = cached_ocr.get("preprocessed_png_b64")
+        cached_pre_png = base64.b64decode(pre_b64) if isinstance(pre_b64, str) and pre_b64 else cropped_png
         return OcrPipelineResult(
             cropped_png=cropped_png,
-            preprocessed_png=cropped_png,
+            preprocessed_png=cached_pre_png,
             raw_ocr_json=cached_raw,
             avg_confidence=float(cached_ocr["avg_confidence"]),
             preprocess_ms=0,
@@ -275,11 +278,14 @@ def run_ocr_on_bytes(
         "cache_hit": False,
     }
 
-    cache.set_json(
-        cache_key,
-        {"raw_ocr_json": raw_ocr_json, "avg_confidence": avg_conf},
-        ttl_seconds=1800,
-    )
+    # 仅对 <=1.5MB 的预处理图内联写入缓存，防止超高分辨率图片撑爆内存缓存
+    cache_payload: dict[str, Any] = {
+        "raw_ocr_json": raw_ocr_json,
+        "avg_confidence": avg_conf,
+    }
+    if len(preprocessed_png) <= 1_500_000:
+        cache_payload["preprocessed_png_b64"] = base64.b64encode(preprocessed_png).decode("ascii")
+    cache.set_json(cache_key, cache_payload, ttl_seconds=1800)
 
     return OcrPipelineResult(
         cropped_png=cropped_png,

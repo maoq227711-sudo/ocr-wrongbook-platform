@@ -57,12 +57,15 @@ def escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def load_valid_tags(db: Session, tag_ids: list[int]) -> list[KnowledgeTag]:
-    """按 ID 列表加载存在的知识点标签。"""
+def load_valid_tags(db: Session, tag_ids: list[int], tenant_id: str | None = None) -> list[KnowledgeTag]:
+    """按 ID 列表加载当前租户可见的有效知识点标签（tenant_id=None 时不限制租户，供管理员使用）。"""
     if not tag_ids:
         return []
     unique_ids = list(dict.fromkeys(tag_ids))
-    return list(db.scalars(select(KnowledgeTag).where(KnowledgeTag.id.in_(unique_ids))).all())
+    stmt = select(KnowledgeTag).where(KnowledgeTag.id.in_(unique_ids))
+    if tenant_id is not None:
+        stmt = stmt.where(or_(KnowledgeTag.tenant_id.is_(None), KnowledgeTag.tenant_id == tenant_id))
+    return list(db.scalars(stmt).all())
 
 
 def collect_descendant_tag_ids(db: Session, root_tag_id: int) -> list[int]:
@@ -95,7 +98,7 @@ def load_authorized_question_image(
             img_url = task.cropped_img_url
     elif question_id is not None:
         q = db.get(WrongQuestion, question_id)
-        if q is not None:
+        if q is not None and q.deleted_at is None:
             assert_question_read_access(q, current_user)
             img_url = q.source_img_url
 

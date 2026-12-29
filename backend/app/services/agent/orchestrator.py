@@ -71,7 +71,10 @@ class WrongbookLangChainAgent:
         candidate_set = set(candidate_ids)
 
         if candidate_ids:
-            stmt = select(WrongQuestion.id).where(WrongQuestion.id.in_(candidate_ids))
+            stmt = select(WrongQuestion.id).where(
+                WrongQuestion.id.in_(candidate_ids),
+                WrongQuestion.deleted_at.is_(None),
+            )
             if user.role != "admin":
                 stmt = stmt.where(WrongQuestion.user_id == user.id)
             alive_ids = {int(row_id) for row_id in db.scalars(stmt).all()}
@@ -266,19 +269,28 @@ class WrongbookLangChainAgent:
         max_steps: int,
     ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
         """联网模式：通过 ChatOpenAI.bind_tools() 驱动标准 LangChain 多步 ReAct 工具调用循环。"""
+        managed_http_client: Any | None = None
         if llm_override is not None:
             llm_with_tools = llm_override.bind_tools(lc_tools) if hasattr(llm_override, "bind_tools") else llm_override
         else:
             from langchain_openai import ChatOpenAI
 
+            from app.core.ssrf import build_safe_httpx_client, validate_outbound_url
+
+            managed_http_client = build_safe_httpx_client(timeout=45.0)
             client_kwargs: dict[str, Any] = {
                 "api_key": api_key,
                 "model": (model or "gpt-4o-mini").strip(),
                 "temperature": 0.2,
                 "timeout": 45,
+                "http_client": managed_http_client,
             }
             if base_url and base_url.strip():
-                client_kwargs["base_url"] = base_url.strip().rstrip("/")
+                try:
+                    client_kwargs["base_url"] = validate_outbound_url(base_url, allow_localhost_in_dev=True)
+                except Exception:
+                    managed_http_client.close()
+                    raise
             llm_with_tools = ChatOpenAI(**client_kwargs).bind_tools(lc_tools)
 
         sys_prompt = self.SYSTEM_PROMPT
@@ -294,54 +306,61 @@ class WrongbookLangChainAgent:
         entity_updates: dict[str, Any] = {}
         final_answer = ""
 
-        for step_idx in range(1, max(1, max_steps) + 1):
-            ai_msg = llm_with_tools.invoke(messages)
-            messages.append(ai_msg)
-            tool_calls = getattr(ai_msg, "tool_calls", None) or []
-            if not tool_calls:
-                final_answer = str(ai_msg.content or "").strip()
-                break
+        try:
+            for step_idx in range(1, max(1, max_steps) + 1):
+                ai_msg = llm_with_tools.invoke(messages)
+                messages.append(ai_msg)
+                tool_calls = getattr(ai_msg, "tool_calls", None) or []
+                if not tool_calls:
+                    final_answer = str(ai_msg.content or "").strip()
+                    break
 
-            for tc in tool_calls:
-                t_name = str(tc.get("name") or "")
-                t_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-                tc_id = str(tc.get("id") or f"call_{step_idx}_{uuid.uuid4().hex[:6]}")
-                tool = tool_map.get(t_name)
-                st0 = time.perf_counter()
-                ok_flag = True
-                err_msg = ""
-                tool_output = ""
-                if tool is None:
-                    ok_flag = False
-                    err_msg = f"未注册的工具：{t_name}"
-                    tool_output = json.dumps({"error": err_msg}, ensure_ascii=False)
-                else:
-                    try:
-                        tool_output = str(tool.invoke(t_args))
-                        parsed = json.loads(tool_output)
-                        entity_updates.update(
-                            _extract_entities_from_tool_result(t_name, t_args, parsed, prev_entities)
-                        )
-                        _, step_cites = _render_grounded_answer(t_name, parsed, used_memory=False)
-                        citations.extend(step_cites)
-                        card_refs.extend(_collect_card_refs_from_tool(t_name, parsed))
-                    except Exception as exc:
+                for tc in tool_calls:
+                    t_name = str(tc.get("name") or "")
+                    t_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    tc_id = str(tc.get("id") or f"call_{step_idx}_{uuid.uuid4().hex[:6]}")
+                    tool = tool_map.get(t_name)
+                    st0 = time.perf_counter()
+                    ok_flag = True
+                    err_msg = ""
+                    tool_output = ""
+                    if tool is None:
                         ok_flag = False
-                        err_msg = str(exc)
+                        err_msg = f"未注册的工具：{t_name}"
                         tool_output = json.dumps({"error": err_msg}, ensure_ascii=False)
-                step_ms = round((time.perf_counter() - st0) * 1000.0, 3)
-                self.registry.record_execution(t_name, step_ms, ok_flag)
-                steps.append(
-                    {
-                        "step": len(steps) + 1,
-                        "tool": t_name,
-                        "args": t_args,
-                        "ok": ok_flag,
-                        "error": err_msg,
-                        "latency_ms": step_ms,
-                    }
-                )
-                messages.append(ToolMessage(content=tool_output, tool_call_id=tc_id, name=t_name))
+                    else:
+                        try:
+                            tool_output = str(tool.invoke(t_args))
+                            parsed = json.loads(tool_output)
+                            entity_updates.update(
+                                _extract_entities_from_tool_result(t_name, t_args, parsed, prev_entities)
+                            )
+                            _, step_cites = _render_grounded_answer(t_name, parsed, used_memory=False)
+                            citations.extend(step_cites)
+                            card_refs.extend(_collect_card_refs_from_tool(t_name, parsed))
+                        except Exception as exc:
+                            ok_flag = False
+                            err_msg = str(exc)
+                            tool_output = json.dumps({"error": err_msg}, ensure_ascii=False)
+                    step_ms = round((time.perf_counter() - st0) * 1000.0, 3)
+                    self.registry.record_execution(t_name, step_ms, ok_flag)
+                    steps.append(
+                        {
+                            "step": len(steps) + 1,
+                            "tool": t_name,
+                            "args": t_args,
+                            "ok": ok_flag,
+                            "error": err_msg,
+                            "latency_ms": step_ms,
+                        }
+                    )
+                    messages.append(ToolMessage(content=tool_output, tool_call_id=tc_id, name=t_name))
+        finally:
+            if managed_http_client is not None:
+                try:
+                    managed_http_client.close()
+                except Exception:
+                    pass
 
         if not final_answer:
             final_answer = "已完成工具检索与多步编排，请查看关联错题与溯源引用。"

@@ -10,7 +10,7 @@ from app.core.config import get_settings
 from app.core.observability import PROMETHEUS_CONTENT_TYPE, metrics_collector
 from app.core.rate_limit import _is_trusted_proxy, _parse_trusted_networks, extract_client_ip, rate_limiter
 from app.core.response import BusinessException, ERR_FORBIDDEN, ok
-from app.core.security import bearer_scheme, decode_access_token, get_current_user
+from app.core.security import bearer_scheme, decode_access_token, get_current_user, require_roles
 from app.core.tenant import get_tenant_quota_snapshot
 from app.infra.cache import get_cache
 from app.infra.database import get_db
@@ -36,7 +36,16 @@ def assert_prometheus_scrape_allowed(
     if credentials and credentials.credentials:
         claims = decode_access_token(credentials.credentials)
         if claims.get("role") == "admin":
-            return
+            sub = claims.get("sub")
+            if sub and str(sub).isdigit():
+                from app.core.tenant import pg_auth_lookup_context
+                from app.infra.database import SessionLocal
+
+                with SessionLocal() as check_db:
+                    with pg_auth_lookup_context(check_db):
+                        adm = check_db.get(User, int(sub))
+                    if adm is not None and getattr(adm, "is_active", True) and adm.role == "admin":
+                        return
     raise BusinessException("Prometheus 监控端点仅限内网抓取或管理员访问", code=ERR_FORBIDDEN, http_status=403)
 
 
@@ -54,10 +63,19 @@ def get_prometheus_metrics(
     return PlainTextResponse(content=text_body, media_type=PROMETHEUS_CONTENT_TYPE)
 
 
-@router.get("/system", summary="获取实时系统性能、缓存命中率、多租户配额、向量索引与全链路追踪快照")
-def get_system_metrics(
+@router.get("/quota", summary="获取当前登录用户所属租户的个人配额与在途队列快照")
+def get_my_tenant_quota(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+) -> dict:
+    """面向普通登录用户的轻量配额接口，仅返回本人所属租户配额，不暴露全局请求追踪或服务器资源。"""
+    return ok(get_tenant_quota_snapshot(db, current_user))
+
+
+@router.get("/system", summary="获取实时系统性能、缓存命中率、多租户配额、向量索引与全链路追踪快照（仅管理员）")
+def get_system_metrics(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("admin")),
 ) -> dict:
     """汇总实时 QPS、P50/P95/P99 接口延迟、缓存命中率、多租户隔离配额、本地向量 RAG 统计与全链路追踪。"""
     settings = get_settings()

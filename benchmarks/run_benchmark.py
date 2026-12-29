@@ -1,9 +1,13 @@
-"""毕业论文轻量 OCR 对比实验自动化评测脚本：真实采集模型体积、CPU耗时、内存峰值与字符错误率 CER。"""
+"""毕业论文轻量 OCR 对比实验自动化评测脚本：支持 50+ 样张与外部实拍目录，按场景聚合输出 CER/耗时与高清图表。"""
 
+from __future__ import annotations
+
+import argparse
 import csv
 import json
 import sys
 import time
+from collections import defaultdict
 from pathlib import Path
 
 import matplotlib
@@ -17,10 +21,11 @@ BACKEND_ROOT = PROJECT_ROOT / "backend"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from app.infra.cache import get_cache  # noqa: E402
 from app.services.dedup_service import normalize_stem  # noqa: E402
 from app.services.ocr_pipeline import run_ocr_on_bytes  # noqa: E402
 
-DATASET_DIR = PROJECT_ROOT / "benchmarks" / "sample_dataset"
+DEFAULT_DATASET_DIR = PROJECT_ROOT / "benchmarks" / "sample_dataset"
 RESULT_DIR = PROJECT_ROOT / "benchmarks" / "results"
 
 
@@ -67,9 +72,9 @@ def _configure_matplotlib_cn_font() -> None:
     plt.rcParams["axes.unicode_minus"] = False
 
 
-def run_experiment() -> None:
+def run_experiment(dataset_dir: Path = DEFAULT_DATASET_DIR) -> None:
     """运行方案 A（裸跑 RapidOCR）与方案 B（OpenCV 预处理 + RapidOCR）对比实验并导出 CSV 与图表。"""
-    gt_file = DATASET_DIR / "ground_truth.json"
+    gt_file = dataset_dir / "ground_truth.json"
     if not gt_file.exists():
         raise FileNotFoundError(f"未找到测试集真值文件：{gt_file}，请先运行 scripts/generate_demo_papers.py")
 
@@ -78,8 +83,8 @@ def run_experiment() -> None:
     model_size_mb = measure_onnx_model_size_mb()
     proc = psutil.Process()
 
-    # 预热一次 RapidOCR 模型加载，避免冷启动影响单题平均耗时统计
-    warmup_bytes = (DATASET_DIR / samples[0]["filename"]).read_bytes()
+    # 预热模型并清空指纹缓存，保证冷/热推理耗时统计公平准确
+    warmup_bytes = (dataset_dir / samples[0]["filename"]).read_bytes()
     run_ocr_on_bytes(
         warmup_bytes,
         {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
@@ -101,6 +106,7 @@ def run_experiment() -> None:
     summary_rows: list[dict] = []
 
     for label, opts in configs:
+        get_cache().clear_all()
         cers: list[float] = []
         pre_times: list[int] = []
         ocr_times: list[int] = []
@@ -108,7 +114,7 @@ def run_experiment() -> None:
         peak_rss_mb = proc.memory_info().rss / (1024 * 1024)
 
         for item in samples:
-            img_bytes = (DATASET_DIR / item["filename"]).read_bytes()
+            img_bytes = (dataset_dir / item["filename"]).read_bytes()
             t0 = time.perf_counter()
             res = run_ocr_on_bytes(
                 page_img_bytes=img_bytes,
@@ -166,36 +172,52 @@ def run_experiment() -> None:
         writer.writeheader()
         writer.writerows(detail_rows)
 
-    # 绘制高清双子图对比柱状图（各场景 CER 对比 + 平均单题耗时分解）
+    # 按场景聚合计算平均 CER 并绘制高清双子图（清晰呈现 10 类干扰场景对比）
     _configure_matplotlib_cn_font()
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 5.0), dpi=200)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.0, 5.4), dpi=200)
 
-    scenarios = [s["scenario"] for s in samples]
+    scenario_order = list(dict.fromkeys(s["scenario"] for s in samples))
     scenario_cn = {
         "clear": "清晰印刷",
         "shadow": "台灯阴影",
         "tilted": "斜拍倾斜",
         "red_ink": "红笔批改",
         "mixed_bilingual": "中英混排",
+        "crease": "纸张折痕",
+        "two_column": "双栏排版",
+        "handwriting_noise": "批注涂改",
+        "low_contrast": "暗光噪点",
+        "complex_formula": "复杂公式",
     }
-    x_labels = [scenario_cn.get(sc, sc) for sc in scenarios]
-    x_pos = list(range(len(scenarios)))
+
+    def _agg_scenario_cer(plan_label: str) -> list[float]:
+        buckets: dict[str, list[float]] = defaultdict(list)
+        for r in detail_rows:
+            if r["plan"] == plan_label:
+                buckets[r["scenario"]].append(float(r["cer_percent"]))
+        return [
+            round(sum(buckets[sc]) / max(1, len(buckets[sc])), 2)
+            for sc in scenario_order
+        ]
+
+    x_labels = [scenario_cn.get(sc, sc) for sc in scenario_order]
+    x_pos = list(range(len(scenario_order)))
     width = 0.36
 
-    plan_a_cer = [r["cer_percent"] for r in detail_rows if r["plan"] == configs[0][0]]
-    plan_b_cer = [r["cer_percent"] for r in detail_rows if r["plan"] == configs[1][0]]
+    plan_a_cer = _agg_scenario_cer(configs[0][0])
+    plan_b_cer = _agg_scenario_cer(configs[1][0])
 
     bars_a = ax1.bar([x - width / 2 for x in x_pos], plan_a_cer, width=width, label="方案A：裸跑 RapidOCR", color="#94a3b8")
     bars_b = ax1.bar([x + width / 2 for x in x_pos], plan_b_cer, width=width, label="方案B：预处理 + RapidOCR", color="#2563eb")
     max_cer = max([*plan_a_cer, *plan_b_cer, 5.0])
-    ax1.set_ylim(0, max_cer * 1.22)
+    ax1.set_ylim(0, max_cer * 1.25)
     for bar in list(bars_a) + list(bars_b):
         val = bar.get_height()
-        ax1.text(bar.get_x() + bar.get_width() / 2, val + max_cer * 0.02, f"{val:.1f}%", ha="center", va="bottom", fontsize=8.5)
+        ax1.text(bar.get_x() + bar.get_width() / 2, val + max_cer * 0.02, f"{val:.1f}%", ha="center", va="bottom", fontsize=7.5)
     ax1.set_xticks(x_pos)
-    ax1.set_xticklabels(x_labels)
-    ax1.set_ylabel("字符错误率 CER（% 越低越好）")
-    ax1.set_title("各干扰场景字符错误率（CER）对比")
+    ax1.set_xticklabels(x_labels, rotation=20, ha="right", fontsize=8.5)
+    ax1.set_ylabel("场景平均字符错误率 CER（% 越低越好）")
+    ax1.set_title(f"10 类干扰场景平均 CER 对比（共 {len(samples)} 张评测样张）")
     ax1.legend(loc="upper left")
     ax1.grid(axis="y", linestyle="--", alpha=0.4)
 
@@ -226,4 +248,7 @@ def run_experiment() -> None:
 
 
 if __name__ == "__main__":
-    run_experiment()
+    parser = argparse.ArgumentParser(description="运行轻量 OCR 对比基准实验（支持自定义实拍样张目录）")
+    parser.add_argument("--dataset-dir", type=Path, default=DEFAULT_DATASET_DIR, help="含 ground_truth.json 的测试集目录")
+    args = parser.parse_args()
+    run_experiment(dataset_dir=args.dataset_dir)

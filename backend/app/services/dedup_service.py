@@ -50,6 +50,7 @@ def find_similar_questions(
     stmt = select(WrongQuestion).where(
         WrongQuestion.user_id == user_id,
         WrongQuestion.subject == subject.strip(),
+        WrongQuestion.deleted_at.is_(None),
     )
     if exclude_question_id is not None:
         stmt = stmt.where(WrongQuestion.id != exclude_question_id)

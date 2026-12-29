@@ -62,6 +62,46 @@ def client() -> Generator[TestClient, None, None]:
         yield tc
 
 
+def ensure_test_tenant(tenant_id: str, teacher_invite_code: str | None = "TEACHER-2026") -> None:
+    """辅助函数：在测试库中预先创建租户实体与租户级教师邀请码（匹配 P0 禁止公开注册自建租户策略）。"""
+    from app.core.tenant import ensure_tenant_exists
+    from app.infra.database import SessionLocal
+
+    with SessionLocal() as db:
+        t = ensure_tenant_exists(db, tenant_id)
+        if teacher_invite_code is not None:
+            t.teacher_invite_code = teacher_invite_code
+        t.is_active = True
+        t.allow_public_register = True
+        db.commit()
+
+
+def create_admin_headers(client: TestClient, username: str = "pytest_admin", password: str = "AdminPass123!") -> dict[str, str]:
+    """辅助函数：幂等创建管理员账号并返回 Bearer Token 请求头。"""
+    from app.core.security import hash_password
+    from app.core.tenant import ensure_tenant_exists
+    from app.infra.database import SessionLocal
+    from app.models.user import User
+
+    with SessionLocal() as db:
+        ensure_tenant_exists(db, "default")
+        u = db.query(User).filter(User.username == username).first()
+        if u is None:
+            db.add(
+                User(
+                    username=username,
+                    password_hash=hash_password(password),
+                    display_name="测试管理员",
+                    role="admin",
+                    tenant_id="default",
+                )
+            )
+            db.commit()
+    resp = client.post("/api/v1/auth/login", json={"username": username, "password": password})
+    assert resp.status_code == 200, resp.text
+    return {"Authorization": f"Bearer {resp.json()['data']['access_token']}"}
+
+
 def register_and_login(
     client: TestClient,
     username: str,

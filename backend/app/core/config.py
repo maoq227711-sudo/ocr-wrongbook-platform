@@ -85,11 +85,23 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gpt-4o-mini"
 
-    # 可插拔向量检索后端（tfidf 本地零依赖默认 | openai_embedding 可选在线稠密语义向量）
-    RETRIEVER_BACKEND: Literal["tfidf", "openai_embedding"] = "tfidf"
+    # 可插拔向量检索后端（tfidf 本地默认 | pgvector 持久化向量索引 | openai_embedding 可选在线稠密语义向量）
+    RETRIEVER_BACKEND: Literal["tfidf", "openai_embedding", "pgvector"] = "tfidf"
     EMBEDDING_API_BASE: str = ""
     EMBEDDING_API_KEY: str = ""
     EMBEDDING_MODEL: str = "text-embedding-3-small"
+
+    # 可选企业级 OIDC / SSO 单点登录配置（默认关闭，按需启用）
+    OIDC_ENABLED: bool = False
+    OIDC_PROVIDER_NAME: str = "校园统一身份认证（SSO）"
+    OIDC_CLIENT_ID: str = ""
+    OIDC_CLIENT_SECRET: str = ""
+    OIDC_AUTHORIZE_URL: str = ""
+    OIDC_TOKEN_URL: str = ""
+    OIDC_USERINFO_URL: str = ""
+    OIDC_REDIRECT_URI: str = "http://localhost:5173/login"
+    OIDC_SCOPES: str = "openid profile email"
+    OIDC_DEFAULT_TENANT_ID: str = "default"
 
     # 文件上传限制与跨域白名单
     MAX_UPLOAD_MB: int = 20

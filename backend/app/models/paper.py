@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.core.time_utils import utcnow_naive
 from app.infra.database import Base
 
 
@@ -24,7 +25,7 @@ class ExamPaper(Base):
     page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     pages_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="READY")
-    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_naive)
 
     user = relationship("User", back_populates="papers")
     ocr_tasks = relationship("OcrTask", back_populates="paper", cascade="all, delete-orphan")

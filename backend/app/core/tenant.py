@@ -11,11 +11,17 @@ from typing import Any, Iterator
 from sqlalchemy import event, func, select, text
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.response import BusinessException, ERR_FORBIDDEN, ERR_INTERNAL, ERR_VALIDATION
 from app.core.time_utils import utcnow_naive
 from app.models.ocr_task import OcrTask
 from app.models.paper import ExamPaper
-from app.models.tenant import DEFAULT_DAILY_OCR_QUOTA, DEFAULT_MAX_PAPERS_PER_USER, Tenant
+from app.models.tenant import (
+    DEFAULT_DAILY_OCR_QUOTA,
+    DEFAULT_MAX_ACTIVE_OCR_TASKS,
+    DEFAULT_MAX_PAPERS_PER_USER,
+    Tenant,
+)
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -28,6 +34,7 @@ _PG_RLS_CONTEXT: ContextVar[tuple[str, bool] | None] = ContextVar("pg_rls_contex
 # 本地单机/SQLite 模式下的固定分片互斥锁池，零内存泄漏且永不因清理引发锁对象分裂
 _QUOTA_LOCK_STRIPE_COUNT = 256
 _QUOTA_LOCK_STRIPES: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(_QUOTA_LOCK_STRIPE_COUNT))
+_TENANT_LOCK_STRIPES: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(_QUOTA_LOCK_STRIPE_COUNT))
 
 
 @contextmanager
@@ -35,6 +42,15 @@ def acquire_user_quota_lock(user_id: int) -> Iterator[None]:
     """按用户 ID 固定分片串行化配额校验与写入窗口，阻断同进程高并发穿透。"""
     lock = _QUOTA_LOCK_STRIPES[abs(int(user_id)) % _QUOTA_LOCK_STRIPE_COUNT]
     with lock:
+        yield
+
+
+@contextmanager
+def acquire_tenant_quota_lock(tenant_id: str) -> Iterator[None]:
+    """按租户 ID 固定分片串行化单租户在途队列与日配额校验窗口，防止吵闹邻居并发穿透。"""
+    tid = normalize_tenant_id(tenant_id)
+    idx = sum(ord(ch) for ch in tid) % _QUOTA_LOCK_STRIPE_COUNT
+    with _TENANT_LOCK_STRIPES[idx]:
         yield
 
 
@@ -168,6 +184,163 @@ def reset_pg_tenant_context(token: Token[tuple[str, bool] | None] | None = None)
     _PG_RLS_CONTEXT.set(None)
 
 
+@contextmanager
+def pg_auth_lookup_context(db: Session) -> Iterator[None]:
+    """在 PostgreSQL Fail-Closed RLS 下为登录/刷新/重名检测开启最小作用域事务级 users 查询许可。"""
+    bind = db.get_bind()
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    if is_pg:
+        db.execute(text("SELECT set_config('app.auth_lookup', 'on', true)"))
+    try:
+        yield
+    finally:
+        if is_pg:
+            try:
+                db.execute(text("SELECT set_config('app.auth_lookup', 'off', true)"))
+            except Exception:
+                pass
+
+
+@contextmanager
+def pg_auth_register_context(db: Session, tenant_id: str) -> Iterator[None]:
+    """在 PostgreSQL Fail-Closed RLS 下为公开注册写入指定租户用户开启受限事务上下文。"""
+    tid = normalize_tenant_id(tenant_id)
+    bind = db.get_bind()
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    if is_pg:
+        db.execute(text("SELECT set_config('app.auth_lookup', 'on', true)"))
+        db.execute(text("SELECT set_config('app.auth_register_tenant', :tid, true)"), {"tid": tid})
+    try:
+        yield
+    finally:
+        if is_pg:
+            try:
+                db.execute(text("SELECT set_config('app.auth_lookup', 'off', true)"))
+                db.execute(text("SELECT set_config('app.auth_register_tenant', '', true)"))
+            except Exception:
+                pass
+
+
+@contextmanager
+def pg_worker_bypass_context(db: Session) -> Iterator[None]:
+    """在 PostgreSQL Fail-Closed RLS 下为后台异步 OCR Worker 开启显式事务级执行上下文。"""
+    bind = db.get_bind()
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    if is_pg:
+        db.execute(text("SELECT set_config('app.rls_bypass', 'on', true)"))
+    try:
+        yield
+    finally:
+        if is_pg:
+            try:
+                db.execute(text("SELECT set_config('app.rls_bypass', 'off', true)"))
+            except Exception:
+                pass
+
+
+@contextmanager
+def pg_scoped_tenant_tx_context(
+    db: Session,
+    tenant_id: str,
+    *,
+    allow_auth_lookup: bool = False,
+) -> Iterator[None]:
+    """为公开注册、密码找回、OIDC 回调等匿名事务设置严格限定单租户的 PostgreSQL RLS 上下文。"""
+    tid = normalize_tenant_id(tenant_id)
+    bind = db.get_bind()
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    if is_pg:
+        db.execute(text("SELECT set_config('app.rls_bypass', 'off', true)"))
+        db.execute(text("SELECT set_config('app.current_tenant_id', :tid, true)"), {"tid": tid})
+        db.execute(text("SELECT set_config('app.auth_register_tenant', :tid, true)"), {"tid": tid})
+        if allow_auth_lookup:
+            db.execute(text("SELECT set_config('app.auth_lookup', 'on', true)"))
+    try:
+        yield
+    finally:
+        if is_pg:
+            try:
+                db.execute(text("SELECT set_config('app.auth_lookup', 'off', true)"))
+                db.execute(text("SELECT set_config('app.auth_register_tenant', '', true)"))
+                db.execute(text("SELECT set_config('app.current_tenant_id', '', true)"))
+            except Exception:
+                pass
+
+
+def check_ocr_quota_and_queue(db: Session, user: User, requested_count: int = 1) -> None:
+    """强制校验全局队列背压、单租户在途 OCR 上限（503）及 tenants.daily_ocr_quota 日配额（429）。"""
+    count_to_add = max(1, int(requested_count))
+    max_global = int(get_settings().OCR_MAX_QUEUE_DEPTH)
+
+    # PostgreSQL Fail-Closed RLS 下普通用户只能见本租户行，统计全局队列深度须临时开启受控计数上下文后立即恢复
+    bind = db.get_bind()
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    if is_pg:
+        with pg_worker_bypass_context(db):
+            global_active = int(
+                db.scalar(select(func.count(OcrTask.id)).where(OcrTask.status.in_(["PENDING", "PROCESSING"]))) or 0
+            )
+        _apply_pg_rls_vars(db, get_user_tenant_id(user), user.role == "admin")
+    else:
+        global_active = int(
+            db.scalar(select(func.count(OcrTask.id)).where(OcrTask.status.in_(["PENDING", "PROCESSING"]))) or 0
+        )
+    if global_active + count_to_add > max_global:
+        raise BusinessException(
+            f"当前 OCR 异步队列积压已达全局上限（{global_active}+{count_to_add}/{max_global}），请稍后重试",
+            code=50301,
+            http_status=503,
+        )
+
+    if user.role == "admin":
+        return
+
+    tid = get_user_tenant_id(user)
+    tenant = assert_tenant_active(db, tid, auto_create=False)
+    if tenant is None:
+        raise BusinessException(f"所属租户（{tid}）不存在，无法提交识别任务", code=ERR_FORBIDDEN, http_status=403)
+
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        db.execute(select(Tenant.id).where(Tenant.id == tid).with_for_update())
+
+    # 1. 单租户在途任务上限（防止单租户突发海量切题打满共享队列影响其他租户）
+    max_tenant_active = int(getattr(tenant, "max_active_ocr_tasks", DEFAULT_MAX_ACTIVE_OCR_TASKS) or DEFAULT_MAX_ACTIVE_OCR_TASKS)
+    tenant_active = int(
+        db.scalar(
+            select(func.count(OcrTask.id))
+            .join(User, User.id == OcrTask.user_id)
+            .where(User.tenant_id == tid, OcrTask.status.in_(["PENDING", "PROCESSING"]))
+        )
+        or 0
+    )
+    if tenant_active + count_to_add > max_tenant_active:
+        raise BusinessException(
+            f"所属租户（{tid}）在途 OCR 队列已达上限（{tenant_active}+{count_to_add}/{max_tenant_active}），请等待当前任务完成后重试",
+            code=50302,
+            http_status=503,
+        )
+
+    # 2. 近 24 小时个人 OCR 日配额拦截（与 get_tenant_quota_snapshot 统计口径一致）
+    daily_quota = int(tenant.daily_ocr_quota or DEFAULT_DAILY_OCR_QUOTA)
+    since_24h = utcnow_naive() - timedelta(hours=24)
+    daily_used = int(
+        db.scalar(
+            select(func.count(OcrTask.id)).where(
+                OcrTask.user_id == user.id,
+                OcrTask.created_at >= since_24h,
+            )
+        )
+        or 0
+    )
+    if daily_used + count_to_add > daily_quota:
+        raise BusinessException(
+            f"当前账号所属租户（{tid}）近 24 小时 OCR 配额不足（已用 {daily_used}/{daily_quota}，本次请求 {count_to_add} 题），请明日再试或联系管理员扩容",
+            code=ERR_FORBIDDEN,
+            http_status=429,
+        )
+
+
 def check_paper_quota(db: Session, user: User) -> None:
     """按 tenants 实体表动态配额校验当前用户试卷上传上限（PostgreSQL 启用用户行锁防并发穿透）。"""
     if user.role == "admin":
@@ -205,6 +378,15 @@ def get_tenant_quota_snapshot(db: Session, user: User) -> dict[str, Any]:
         or 0
     )
 
+    tenant_active_ocr = int(
+        db.scalar(
+            select(func.count(OcrTask.id))
+            .join(User, User.id == OcrTask.user_id)
+            .where(User.tenant_id == tenant_id, OcrTask.status.in_(["PENDING", "PROCESSING"]))
+        )
+        or 0
+    )
+
     return {
         "tenant_id": tenant_id,
         "tenant_name": tenant.name,
@@ -215,4 +397,6 @@ def get_tenant_quota_snapshot(db: Session, user: User) -> dict[str, Any]:
         "papers_quota": int(tenant.max_papers_per_user),
         "daily_ocr_used": daily_ocr,
         "daily_ocr_quota": int(tenant.daily_ocr_quota),
+        "tenant_active_ocr_tasks": tenant_active_ocr,
+        "max_active_ocr_tasks": int(getattr(tenant, "max_active_ocr_tasks", DEFAULT_MAX_ACTIVE_OCR_TASKS)),
     }

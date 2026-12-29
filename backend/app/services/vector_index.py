@@ -12,6 +12,7 @@ from collections.abc import Callable
 from functools import lru_cache
 import hashlib
 import logging
+import math
 import re
 import threading
 import time
@@ -338,7 +339,10 @@ class TfidfLocalRetriever(BaseVectorRetriever):
         （适用于诊断接口传入题目 stem_text 召回历史错题，避免题干含“图片”等词误触发浏览意图）。
         """
         t0 = time.perf_counter()
-        stmt = select(WrongQuestion).where(WrongQuestion.user_id == user_id)
+        stmt = select(WrongQuestion).where(
+            WrongQuestion.user_id == user_id,
+            WrongQuestion.deleted_at.is_(None),
+        )
         if subject:
             aliases = get_subject_aliases(subject)
             stmt = stmt.where(WrongQuestion.subject.in_(aliases))
@@ -529,14 +533,17 @@ class OpenAICompatibleEmbeddingRetriever(BaseVectorRetriever):
         if not self._api_key:
             raise RuntimeError("未配置 EMBEDDING_API_KEY")
 
-        resp = httpx.post(
-            f"{self._api_base}/embeddings",
-            headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
-            json={"model": self._model, "input": texts},
-            timeout=self._timeout,
-        )
-        resp.raise_for_status()
-        data = resp.json().get("data") or []
+        from app.core.ssrf import build_safe_httpx_client, validate_outbound_url
+
+        safe_base = validate_outbound_url(self._api_base, allow_localhost_in_dev=True)
+        with build_safe_httpx_client(timeout=self._timeout) as client:
+            resp = client.post(
+                f"{safe_base}/embeddings",
+                headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
+                json={"model": self._model, "input": texts},
+            )
+            resp.raise_for_status()
+            data = resp.json().get("data") or []
         ordered = sorted(data, key=lambda x: int(x.get("index", 0)))
         vecs = [item["embedding"] for item in ordered]
         if len(vecs) != len(texts):
@@ -645,7 +652,10 @@ class OpenAICompatibleEmbeddingRetriever(BaseVectorRetriever):
     ) -> tuple[list[dict[str, Any]], float]:
         """在指定用户错题库中执行在线稠密语义 Embedding 检索（带语料指纹缓存，异常平滑回退本地 TF-IDF）。"""
         t0 = time.perf_counter()
-        stmt = select(WrongQuestion).where(WrongQuestion.user_id == user_id)
+        stmt = select(WrongQuestion).where(
+            WrongQuestion.user_id == user_id,
+            WrongQuestion.deleted_at.is_(None),
+        )
         if subject:
             aliases = get_subject_aliases(subject)
             stmt = stmt.where(WrongQuestion.subject.in_(aliases))
@@ -782,8 +792,262 @@ LocalVectorIndex = TfidfLocalRetriever
 local_vector_index = TfidfLocalRetriever()
 
 
+def compute_persistent_embedding(text: str, dim: int = 256) -> list[float]:
+    """基于分词与确定性符号哈希投影生成 L2 归一化固定维度语义向量（零重型模型依赖、多实例完全一致）。"""
+    vec = np.zeros(dim, dtype=np.float32)
+    tokens = _tokenize_mixed(text)
+    if not tokens:
+        return vec.tolist()
+
+    # 1-gram + 2-gram 特征同时投影，兼顾精确词项与局部短语顺序
+    features: list[str] = list(tokens)
+    for i in range(len(tokens) - 1):
+        features.append(f"{tokens[i]}_{tokens[i + 1]}")
+
+    for feat in features:
+        digest = hashlib.blake2b(feat.encode("utf-8", errors="ignore"), digest_size=8).digest()
+        val = int.from_bytes(digest, "big")
+        bucket = val % dim
+        sign = 1.0 if ((val >> 32) & 1) == 0 else -1.0
+        weight = 1.2 if "_" in feat else 1.0
+        vec[bucket] += sign * weight
+
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-12:
+        vec /= norm
+    return [round(float(x), 6) for x in vec.tolist()]
+
+
+def _format_question_embedding_text(question: WrongQuestion) -> str:
+    tag_text = " ".join(t.name for t in (question.tags or []))
+    return f"{question.subject} {question.stem_text} {question.answer_text} {question.note_text} {tag_text}"
+
+
+def sync_question_embedding(db: Session, question: WrongQuestion) -> None:
+    """将单道错题语义向量同步写入持久化 question_embeddings 表（PG 自动双写原生 pgvector 列）。"""
+    from sqlalchemy import text as sa_text
+
+    from app.models.question_embedding import EMBEDDING_DIM, QuestionEmbedding
+
+    vec = compute_persistent_embedding(_format_question_embedding_text(question), dim=EMBEDDING_DIM)
+    row = db.get(QuestionEmbedding, question.id)
+    if row is None:
+        row = QuestionEmbedding(
+            question_id=question.id,
+            user_id=question.user_id,
+            subject=question.subject,
+            dim=EMBEDDING_DIM,
+        )
+        row.set_vector(vec)
+        db.add(row)
+    else:
+        row.user_id = question.user_id
+        row.subject = question.subject
+        row.set_vector(vec)
+    db.flush()
+
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        vec_literal = "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
+        try:
+            # 使用 SAVEPOINT 保护 PG 双写，异常时仅回滚子事务，避免外层主事务进入 aborted 状态
+            with db.begin_nested():
+                db.execute(
+                    sa_text("UPDATE question_embeddings SET embedding_vec = CAST(:v AS vector) WHERE question_id = :qid"),
+                    {"v": vec_literal, "qid": question.id},
+                )
+        except Exception as exc:
+            logger.warning("同步 PostgreSQL pgvector 列失败（已保留 JSON 向量）: %s", exc)
+
+
+class PgVectorPersistentRetriever(BaseVectorRetriever):
+    """商业级持久化向量检索器：PostgreSQL 使用 pgvector HNSW 原生余弦检索，SQLite 读取持久化向量表。"""
+
+    def __init__(self, fallback: TfidfLocalRetriever) -> None:
+        self._fallback = fallback
+        self._lock = threading.RLock()
+        self._total_queries = 0
+        self._total_latency_ms = 0.0
+
+    def is_pure_browse_query(self, query: str, subject: str | None = None) -> bool:
+        return self._fallback.is_pure_browse_query(query=query, subject=subject)
+
+    def invalidate_kb_index(self) -> None:
+        self._fallback.invalidate_kb_index()
+
+    def search_knowledge_rules(
+        self,
+        query: str,
+        subject: str | None = None,
+        top_k: int = 3,
+    ) -> tuple[list[dict[str, Any]], float]:
+        return self._fallback.search_knowledge_rules(query=query, subject=subject, top_k=top_k)
+
+    def _backfill_missing_embeddings(self, db: Session, user_id: int, subject: str | None) -> None:
+        from sqlalchemy.exc import IntegrityError
+
+        from app.models.question_embedding import QuestionEmbedding
+
+        stmt = (
+            select(WrongQuestion)
+            .outerjoin(QuestionEmbedding, QuestionEmbedding.question_id == WrongQuestion.id)
+            .where(
+                WrongQuestion.user_id == user_id,
+                WrongQuestion.deleted_at.is_(None),
+                QuestionEmbedding.question_id.is_(None),
+            )
+        )
+        if subject:
+            stmt = stmt.where(WrongQuestion.subject.in_(get_subject_aliases(subject)))
+        missing = list(db.scalars(stmt).all())
+        if not missing:
+            return
+        for q in missing:
+            try:
+                with db.begin_nested():
+                    sync_question_embedding(db, q)
+            except IntegrityError:
+                # 并发首次检索同一用户时若已被其他请求回填，幂等忽略主键冲突
+                continue
+        db.commit()
+
+    def search_user_questions(
+        self,
+        db: Session,
+        user_id: int,
+        query: str,
+        subject: str | None = None,
+        exclude_question_id: int | None = None,
+        top_k: int = 3,
+        enable_intent_routing: bool = True,
+    ) -> tuple[list[dict[str, Any]], float]:
+        """从持久化 question_embeddings 执行跨实例共享检索（PG 走 pgvector HNSW `<=>`，SQLite 走持久化向量表）。"""
+        from sqlalchemy import text as sa_text
+
+        from app.models.question_embedding import EMBEDDING_DIM, QuestionEmbedding
+
+        t0 = time.perf_counter()
+        if not (query or "").strip():
+            return [], 0.0
+
+        # 纯泛浏览请求沿用语义意图直通，避免按相似度误排最新/带图题
+        if enable_intent_routing and self.is_pure_browse_query(query, subject=subject):
+            return self._fallback.search_user_questions(
+                db=db,
+                user_id=user_id,
+                query=query,
+                subject=subject,
+                exclude_question_id=exclude_question_id,
+                top_k=top_k,
+                enable_intent_routing=True,
+            )
+
+        self._backfill_missing_embeddings(db, user_id, subject)
+
+        want_images_only = enable_intent_routing and any(kw in query for kw in _IMAGE_ONLY_KEYWORDS)
+        semantic_tokens = (
+            _extract_semantic_tokens(query, subject=subject, want_images_only=want_images_only)
+            if enable_intent_routing
+            else []
+        )
+        search_query = " ".join(semantic_tokens) if semantic_tokens else query
+        q_vec_list = compute_persistent_embedding(search_query, dim=EMBEDDING_DIM)
+        q_vec = np.asarray(q_vec_list, dtype=np.float32)
+
+        owner = db.get(User, user_id)
+        owner_tid = get_user_tenant_id(owner) if owner is not None else "default"
+
+        bind = db.get_bind()
+        ranked: list[dict[str, Any]] = []
+
+        if bind is not None and bind.dialect.name == "postgresql":
+            vec_literal = "[" + ",".join(f"{x:.6f}" for x in q_vec_list) + "]"
+            sql_parts = [
+                "SELECT qe.question_id, 1.0 - (qe.embedding_vec <=> CAST(:qvec AS vector)) AS sim "
+                "FROM question_embeddings qe "
+                "JOIN wrong_questions wq ON wq.id = qe.question_id "
+                "WHERE qe.user_id = :uid AND wq.deleted_at IS NULL AND qe.embedding_vec IS NOT NULL"
+            ]
+            params: dict[str, Any] = {"qvec": vec_literal, "uid": user_id, "lim": max(top_k * 3, 10)}
+            if subject:
+                aliases = list(get_subject_aliases(subject))
+                sql_parts.append("AND qe.subject = ANY(:subjs)")
+                params["subjs"] = aliases
+            if exclude_question_id is not None:
+                sql_parts.append("AND qe.question_id != :exid")
+                params["exid"] = exclude_question_id
+            if want_images_only:
+                sql_parts.append("AND wq.source_img_url IS NOT NULL AND wq.source_img_url != ''")
+            sql_parts.append("ORDER BY qe.embedding_vec <=> CAST(:qvec AS vector) ASC LIMIT :lim")
+            rows_sim = db.execute(sa_text(" ".join(sql_parts)), params).all()
+            if rows_sim:
+                hit_ids = [int(r[0]) for r in rows_sim]
+                q_map = {q.id: q for q in db.scalars(select(WrongQuestion).where(WrongQuestion.id.in_(hit_ids))).all()}
+                for qid, sim in rows_sim:
+                    q_obj = q_map.get(int(qid))
+                    raw_f = float(sim) if sim is not None else 0.0
+                    if not math.isfinite(raw_f):
+                        continue
+                    score = max(0.0, min(0.9999, raw_f))
+                    if q_obj is not None and score >= 0.05:
+                        ranked.append(_build_question_hit(q_obj, round(score, 4), tenant_id=owner_tid))
+        else:
+            stmt = (
+                select(QuestionEmbedding, WrongQuestion)
+                .join(WrongQuestion, WrongQuestion.id == QuestionEmbedding.question_id)
+                .where(
+                    QuestionEmbedding.user_id == user_id,
+                    WrongQuestion.deleted_at.is_(None),
+                )
+            )
+            if subject:
+                stmt = stmt.where(QuestionEmbedding.subject.in_(get_subject_aliases(subject)))
+            if exclude_question_id is not None:
+                stmt = stmt.where(QuestionEmbedding.question_id != exclude_question_id)
+            if want_images_only:
+                stmt = stmt.where(WrongQuestion.source_img_url.is_not(None), WrongQuestion.source_img_url != "")
+
+            pairs = list(db.execute(stmt).all())
+            if pairs:
+                mat_rows: list[list[float]] = []
+                valid_qs: list[WrongQuestion] = []
+                for emb_row, q_obj in pairs:
+                    v = emb_row.get_vector()
+                    if len(v) == EMBEDDING_DIM:
+                        mat_rows.append(v)
+                        valid_qs.append(q_obj)
+                if mat_rows:
+                    doc_mat = np.asarray(mat_rows, dtype=np.float32)
+                    scores = doc_mat @ q_vec
+                    for q_obj, raw_s in zip(valid_qs, scores):
+                        s_val = max(0.0, min(0.9999, float(raw_s)))
+                        if s_val >= 0.05:
+                            ranked.append(_build_question_hit(q_obj, round(s_val, 4), tenant_id=owner_tid))
+
+        ranked.sort(key=lambda x: x["score"], reverse=True)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        with self._lock:
+            self._total_queries += 1
+            self._total_latency_ms += elapsed_ms
+        return ranked[:top_k], elapsed_ms
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            avg_ms = round(self._total_latency_ms / self._total_queries, 3) if self._total_queries > 0 else 0.0
+            kb_stats = self._fallback.stats()
+            return {
+                "engine": "pgvector_persistent",
+                "indexed_kb_docs": kb_stats["indexed_kb_docs"],
+                "vector_dim": 256,
+                "total_queries": self._total_queries,
+                "avg_latency_ms": avg_ms,
+            }
+
+
 @lru_cache(maxsize=4)
 def _build_cached_retriever(backend: str, api_base: str, api_key: str, model: str) -> BaseVectorRetriever:
+    if backend == "pgvector":
+        return PgVectorPersistentRetriever(fallback=local_vector_index)
     if backend == "openai_embedding" and api_key:
         return OpenAICompatibleEmbeddingRetriever(
             fallback=local_vector_index,

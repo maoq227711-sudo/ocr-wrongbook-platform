@@ -4,7 +4,11 @@
 
 > **核心工程亮点**：
 > 1. **双模式可切换抽象架构（`APP_MODE=local | docker`）**：本地开发与答辩断网兜底默认使用 SQLite WAL + 进程内异步线程池 + 线程安全 LRU/TTL 缓存 + 本地存储（普通 8GB 内存纯 CPU 笔记本内存峰值仅 ~240 MB，双击桌面图标一键秒开）；生产与云服务器环境通过环境变量一键切换至 **PostgreSQL + Redis + Celery + MinIO** 全栈容器编排。
-> 2. **生产级分布式扩展、纵深安全基线、独立多租户实体、可插拔检索与模块化全栈 Agent 工作台**：内置 Cache-Aside 读写加速、OCR SHA-256 内容指纹缓存（**59.5× 加速**）、双模式分布式滑动窗口限流（Local LRU 防泄漏 / Redis `EVALSHA` 原子 Lua + 受信任代理白名单防 XFF 伪造）、多实例 Redis Agent 会话同步（含全局单调 `op_seq` 墓碑）、标准 Prometheus 0.0.4 `/metrics` 指标端点（自动归并 404 防高基数 OOM）、**独立 `tenants` 租户实体表与外键约束（支持动态配额、停用全链路阻断及可选 PostgreSQL RLS）**、生产弱密钥启动 Fail-Fast 熔断、**短效 Access Token + HttpOnly Refresh Token 单次轮换（重放自动吊销令牌族）+ 独立服务端登出黑名单 + 原子防爆破锁定 + 前端 Axios 401 单飞自动续期**、独立文件签名密钥与租户/用户归属绑定、**可插拔向量检索抽象（默认零依赖 TF-IDF L2 / 可选 OpenAI-Compatible Embedding 稠密语义检索与故障平滑回退）**、**113 类 8 学科外置 JSON 规则资产（Pydantic Schema 校验 + 热重载联动失效）**、**标准 MCP Server（官方 SDK v2，stdio + JWT HTTP JSON-RPC 双模）**、**模块化 LangChain Agent 子包（`services/agent/` 5 模块 + 前端 `components/agent/` & `components/wrongbook/` 组件化拆分）**、非 root 多 Worker Docker 容器、GitHub Actions 全栈门禁（SAST 100 源文件 0 漏洞 + Bandit 0 高中危 + pip-audit + ESLint 0 errors + **66 项后端 pytest + 9 项前端 Vitest 单元测试**）。
+> 2. **企业级多租户闭环、纵深安全基线、全栈可观测性与持久化向量检索**：
+>    - **纵深安全与多租户闭环**：统一跨租户读权限守卫（阻断教师跨租户导出 IDOR）、公共 SSRF 出站校验器（拒绝私网 IPv4/IPv6、DNS 重绑定、内网容器名、生产 `localhost` 与跨网段重定向）、禁止公开注册私建租户 + 租户级教师邀请码、OCR 日配额（429）与单租户在途并发上限（503）真拦截、按租户精准缓存失效、PostgreSQL 严格 **Fail-Closed RLS**（`FORCE ROW LEVEL SECURITY` + `WITH CHECK` + 非 `SUPERUSER` 角色 `ocr_app`）、租户级 `KnowledgeTag` 隔离（平台只读模板 vs 租户自定义标签）；
+>    - **认证与传输加固**：**前端 Access Token 纯内存保存（`localStorage` 零落盘）+ 刷新走 HttpOnly Refresh Cookie 静默换票 + 单次轮换重放吊销令牌族 + 密码找回（SHA-256 单次令牌）+ 标准 OIDC/PKCE SSO 单点登录**、生产环境演示一键登录开关隔离、Nginx CSP/Permissions-Policy 与 HTTPS/HSTS 生产模板、数据库迁移拆离至独立 `migrate` 容器消除多副本竞态；
+>    - **运营治理与可观测性**：管理员后台（`/api/v1/admin` + `/admin` 租户配额/用户管控/不可篡改 `audit_logs` 审计日志）、错题软删除回收站（支持恢复与永久物理删除）、官方 `prometheus_client` 多进程指标聚合（`PROMETHEUS_MULTIPROC_DIR`）与 `ContextVar` 自动注入 `request_id` 的结构化 JSON 日志；
+>    - **持久化检索与质量门禁**：可插拔向量检索（本地 TF-IDF L2 / PostgreSQL `pgvector` HNSW 持久化向量索引 / OpenAI-Compatible Embedding）、`React.lazy` 路由级懒加载（首屏主包缩减 59.5%）、`requirements.lock` 精确锁依赖、GitHub Actions 全栈覆盖率与安全门禁（SAST 0 漏洞 + Bandit 0 高中危 + ESLint 0 errors + **96 项后端 pytest（覆盖率 >80%）+ 17 项前端 Vitest 单测与组件测试 + Playwright 核心链路 E2E**）。
 > 3. **架构技术决策记录（ADR）**：详见 [docs/adr/README.md](./docs/adr/README.md)（含双模式架构、本地轻量向量 RAG、MCP 双模与防越权、LangChain Agent 记忆与评测、Context Window 预算与复习 Workflow、多模态原题卡片与双模工作台、零前置卡片直出与四层联动硬删除 **7 篇标准 ADR 文档**）。
 
 ---
@@ -82,23 +86,23 @@ sequenceDiagram
 
 | **架构层** | **关键技术选型** |
 | :--- | :--- |
-| **前端工作台** | React 18、Vite 6、TypeScript 5、Ant Design 5、Tailwind CSS 3、Konva (`react-konva`)、KaTeX、ECharts 5、Zustand、Axios 401 单飞续期拦截器、ESLint v9 + Vitest 单元测试 |
-| **后端与高并发** | Python 3.13、FastAPI（47 个 REST/SSE/MCP/Agent/Workflow/Prometheus 接口）、SQLAlchemy 2.0、Alembic、Cache-Aside 双模式缓存（Local LRU+TTL / Redis）、双模式原子滑动窗口限流（Local LRU / Redis Lua）、标准 Prometheus 0.0.4 `/metrics`、标准 MCP Server（官方 SDK v2）、LangChain Core 多模态 Agent（Redis 跨实例记忆同步） |
-| **安全防御** | PyJWT（短效 Access + HttpOnly Refresh 单次轮换 + 重放吊销令牌族）、独立认证黑名单与原子防爆破锁定、生产弱密钥启动熔断、独立密钥 HMAC-SHA256 租户/用户绑定文件签名、bcrypt（72B UTF-8 守卫）、RBAC 权限隔离、PDF 防内联 XSS (`nosniff` + `attachment`)、SAST + Bandit + pip-audit / npm audit |
-| **轻量 OCR 与 AI** | OpenCV（去红批/去阴影/纠偏/墨迹投影自动切题）、RapidOCR ONNX（13.07 MB）、SHA-256 OCR 指纹缓存、pypdfium2、可插拔检索策略（本地 TF-IDF L2 / 在线 Embedding API）、8 学科 113 类 JSON 外置规则资产（同科硬隔离 + 热重载）+ OpenAI 兼容多模态看图解题与 SSE 追问 |
+| **前端工作台** | React 18（`React.lazy` 路由级懒加载分包）、Vite 6、TypeScript 5、Ant Design 5、Tailwind CSS 3、Konva (`react-konva`)、KaTeX、ECharts 5、Zustand（纯内存 Access Token + 刷新静默换票）、Axios 401 单飞续期拦截器、ESLint v9 + Vitest/Testing Library 组件测试 + Playwright E2E |
+| **后端与高并发** | Python 3.12+/3.13、FastAPI（含 `/api/v1/admin` 运营后台、密码找回与 OIDC/SSO）、SQLAlchemy 2.0、Alembic（独立 `migrate` 容器）、Cache-Aside 租户隔离缓存、双模式原子滑动窗口限流、官方 `prometheus_client` 多进程指标、结构化 JSON 日志（`request_id`）、标准 MCP Server、LangChain Agent 子包 |
+| **安全防御** | 统一出站 SSRF 防护校验器（私网/IPv6/DNS/重定向全拦截）、PyJWT（纯内存 Access + HttpOnly Refresh 轮换 + 重放吊销）、密码找回与 OIDC/PKCE SSO、租户级教师邀请码与禁公开建租户、PostgreSQL Fail-Closed `FORCE RLS` + 非 Superuser `ocr_app`、Nginx CSP/HSTS/TLS、SAST + Bandit + 依赖锁文件与 CVE 审计 |
+| **轻量 OCR 与 AI** | OpenCV（去红批/去阴影/纠偏/自动切题）、RapidOCR ONNX（13.07 MB）、SHA-256 指纹缓存（返回真实预处理图）、pypdfium2、三模可插拔向量检索（本地 TF-IDF L2 / PostgreSQL `pgvector` HNSW 持久化 / 在线 Embedding API）、8 学科 113 类 JSON 外置规则资产 + 多模态看图解题与 SSE 追问 |
 | **业务核心算法** | jieba + scikit-learn TF-IDF 余弦相似度查重与举一反三推荐、艾宾浩斯遗忘曲线调度、ReportLab 中文 PDF + python-docx |
-| **部署与运维** | 单端口全栈托管 + Windows 桌面快捷方式（`scripts/launch-app.ps1`）、Docker Compose 5 容器编排（PostgreSQL / Redis / MinIO / Backend+Worker / Nginx） |
+| **部署与运维** | 单端口全栈托管 + Windows 桌面快捷方式（`scripts/launch-app.ps1`）、Docker Compose 生产级编排（PostgreSQL `pgvector` / Redis / MinIO / 独立 `migrate` / Backend+Worker / Nginx） |
 
 ---
 
 ## 四、实测轻量 OCR 性能与消融对比数据（纯 CPU）
 
-> 测试环境：Windows 10、AMD Ryzen 5 5500U（纯 CPU 4 线程，无独立 GPU）、8GB 内存；评测脚本：[benchmarks/run_benchmark.py](./benchmarks/run_benchmark.py)（覆盖清晰印刷、台灯阴影、6.5°斜拍倾斜、红笔阅卷批注干扰、中英混排 5 类黄金测试样张）。
+> 测试环境：Windows 10、纯 CPU（无独立 GPU）；评测脚本：[benchmarks/run_benchmark.py](./benchmarks/run_benchmark.py)（覆盖清晰印刷、台灯阴影、斜拍倾斜、红笔批改、中英混排、纸张折痕、双栏排版、手写涂改干扰、暗光噪点、复杂公式 **10 类场景共 50 张评测样张**，并支持 `--dataset-dir` 一键接入外部真实手机拍摄样张）。
 
-| 评测方案 | ONNX 模型体积 | 平均预处理耗时 | 平均推理耗时 | 进程峰值内存 | 全场景平均 CER | 红笔批改干扰场景 CER |
+| 评测方案（50 样张全场景） | ONNX 模型体积 | 平均预处理耗时 | 平均推理耗时 | 进程峰值内存 | 10 场景平均 CER | 相对降错收益 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **方案 A：RapidOCR 默认裸跑** | 13.07 MB | 0.0 ms | 1193.2 ms | 232.4 MB | 4.48% | 19.48% |
-| **方案 B：OpenCV 预处理 + RapidOCR** | **13.07 MB** | **77.4 ms** | **1218.2 ms** | **240.2 MB** | **1.16%（相对下降 74.1%）** | **2.60%（相对下降 86.7%）** |
+| **方案 A：RapidOCR 默认裸跑** | 13.07 MB | 0.0 ms | 1325.9 ms | 317.4 MB | 6.97% | 基线 |
+| **方案 B：OpenCV 预处理 + RapidOCR** | **13.07 MB** | **80.8 ms** | **1322.8 ms** | **335.0 MB** | **4.09%** | **CER 相对下降 41.3%** |
 
 复现实验与生成 200 DPI 对比柱状图（输出至 `benchmarks/results/`）：
 
@@ -137,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev-start.ps1
 - 教师端：`teacher1`（可查看全平台班级高频错题 Top 20 并一键导入组卷篮导出讲评卷）
 - 管理员：`admin`
 
-> 答辩现场可直接上传 `benchmarks/sample_dataset/` 下的 5 张黄金测试样张及 1 份双页 PDF（`06_multipage_demo.pdf`）进行全流程离线演示。
+> 答辩现场可直接上传 `benchmarks/sample_dataset/` 下的 50 张全场景测试样张及 1 份双页 PDF（`06_multipage_demo.pdf`）进行全流程离线演示。生产构建默认隐藏一键演示按钮，如需展示可通过 `VITE_ENABLE_DEMO_LOGIN=true` 显式开启。
 
 ### 方式二：Docker Compose 生产级容器编排
 
@@ -167,7 +171,7 @@ backend\.venv\Scripts\python.exe backend\scripts\mcp_client_demo.py
 # 1. 运行 LangChain 多轮记忆与工具调用端到端演示
 backend\.venv\Scripts\python.exe backend\scripts\langchain_agent_demo.py
 
-# 2. 运行 10 用例 Agent 自动化评测（工具选择/参数提取/多轮记忆/溯源 100%，稳态 P95 ~25 ms）
+# 2. 运行 36 用例 Agent 自动化评测（覆盖多轮/多学科/边界/Prompt注入与跨租户越权探测，工具/参数/记忆/溯源/零泄露全部 100%，P95 ~15 ms）
 backend\.venv\Scripts\python.exe benchmarks\eval_agent.py
 ```
 
@@ -176,18 +180,21 @@ backend\.venv\Scripts\python.exe benchmarks\eval_agent.py
 ## 六、自动化测试验证
 
 ```powershell
-# 1. 运行后端全量自动化测试（46 项：鉴权 RBAC、6 项安全回归、5 场景 OCR、全页切题、缓存一致性、429 限流、SSE 流式追问、MCP 双模联调、LangChain Agent 路由/数量解析/跨科硬隔离/113 类规则库/四层硬删除/记忆压缩/三阶段 Workflow/评测与防越权、导出）
+# 1. 运行后端全量自动化测试与覆盖率门禁（96 项测试，含 P0 安全与多租户闭环、P1 治理与可观测性、P2 pgvector/找回密码/OIDC 回归）
 cd backend
-.\.venv\Scripts\pytest.exe -v
+.\.venv\Scripts\python.exe -m pytest --cov=app --cov-fail-under=70 -v
 
-# 2. 运行 SAST 静态安全扫描门禁（80 个前后端源文件 0 高危/0 中危）
+# 2. 运行 SAST 静态安全扫描门禁（0 高危/0 中危）
 cd ..
 backend\.venv\Scripts\python.exe scripts\security_scan.py
 
 # 3. 运行高并发与缓存加速实测压测（需先启动 8000 端口服务）
 backend\.venv\Scripts\python.exe benchmarks\load_test.py
 
-# 4. 运行前端 TypeScript 严格类型检查与生产构建
+# 4. 运行前端单测/组件测试、ESLint、生产构建与 Playwright E2E 冒烟
 cd frontend
+npm.cmd run test:coverage
+npm.cmd run lint
 npm.cmd run build
+npm.cmd run test:e2e
 ```

@@ -21,7 +21,10 @@ def test_tenant_entity_table_foreign_key_dynamic_quota_and_disable_guard(client:
     fks = inspector.get_foreign_keys("users")
     assert any(fk.get("referred_table") == "tenants" and "tenant_id" in (fk.get("constrained_columns") or []) for fk in fks)
 
-    # 2. 注册独立租户用户 -> 自动落库 Tenant 实体并支持自定义配额
+    from tests.conftest import ensure_test_tenant
+
+    # 2. 预建独立租户后注册用户 -> 支持自定义动态配额
+    ensure_test_tenant("campus_x")
     reg = client.post(
         "/api/v1/auth/register",
         json={
@@ -255,6 +258,9 @@ def test_review_fixes_retriever_contract_disabled_tenant_files_and_hot_reload(cl
     assert hasattr(dense, "is_pure_browse_query")
 
     # 2. C2：停用租户后，无论带 Token 还是仅凭签名访问 /api/v1/files/... 均返回 403
+    from tests.conftest import ensure_test_tenant
+
+    ensure_test_tenant("campus_file_off")
     reg = client.post(
         "/api/v1/auth/register",
         json={"username": "v16_file_dis_u", "password": "pass123456", "role": "student", "tenant_id": "campus_file_off"},

@@ -133,7 +133,10 @@ def _hydrate_question_cards(
             break
 
     qids = list(ordered_meta.keys())
-    stmt = select(WrongQuestion).where(WrongQuestion.id.in_(qids))
+    stmt = select(WrongQuestion).where(
+        WrongQuestion.id.in_(qids),
+        WrongQuestion.deleted_at.is_(None),
+    )
     if user.role != "admin":
         stmt = stmt.where(WrongQuestion.user_id == user.id)
     rows = {q.id: q for q in db.scalars(stmt).all()}

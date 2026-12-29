@@ -1,20 +1,108 @@
-/** 登录与注册页：现代双栏 SaaS 风格 + 一键填入学生/教师/管理员演示账号 */
+/** 登录与注册页：现代双栏 SaaS 风格 + 受环境开关控制的演示账号快捷入口（生产构建默认关闭） */
 
-import React, { useState } from "react";
-import { Button, Card, Form, Input, Select, Space, Tabs, Tag, message } from "antd";
-import { LockOutlined, UserOutlined, ThunderboltOutlined, SafetyCertificateOutlined, FilePdfOutlined } from "@ant-design/icons";
-import { useNavigate } from "react-router-dom";
+import React, { useEffect, useRef, useState } from "react";
+import { Button, Card, Divider, Form, Input, Modal, Select, Space, Tabs, Tag, message } from "antd";
+import { LockOutlined, UserOutlined, ThunderboltOutlined, SafetyCertificateOutlined, FilePdfOutlined, LoginOutlined } from "@ant-design/icons";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { authApi } from "../api/endpoints";
 import { useAuthStore } from "../stores/authStore";
 
+/** 仅当显式开启 VITE_ENABLE_DEMO_LOGIN=true（或本地开发模式未显式关闭）时渲染演示一键填入面板 */
+export function isDemoLoginEnabled(env: { DEV?: boolean; VITE_ENABLE_DEMO_LOGIN?: string } = import.meta.env): boolean {
+  if (env.VITE_ENABLE_DEMO_LOGIN === "true") return true;
+  if (env.VITE_ENABLE_DEMO_LOGIN === "false") return false;
+  return Boolean(env.DEV);
+}
+
 export const LoginPage: React.FC = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const setAuth = useAuthStore((s) => s.setAuth);
   const [loginForm] = Form.useForm();
   const [regForm] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState("login");
+  const [oidcInfo, setOidcInfo] = useState<{ enabled: boolean; provider_name: string }>({
+    enabled: false,
+    provider_name: "企业单点登录（SSO）",
+  });
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetStep, setResetStep] = useState<"request" | "confirm">("request");
+  const [resetUsername, setResetUsername] = useState("");
+  const [resetToken, setResetToken] = useState("");
+  const [resetNewPwd, setResetNewPwd] = useState("");
+  const [resetSubmitting, setResetSubmitting] = useState(false);
   const regRole = Form.useWatch("role", regForm) || "student";
+
+  useEffect(() => {
+    authApi
+      .oidcConfig()
+      .then(setOidcInfo)
+      .catch(() => {});
+  }, []);
+
+  const oidcConsumedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const code = searchParams.get("code");
+    const state = searchParams.get("state");
+    if (!code || !state) return;
+    const dedupKey = `${state}:${code}`;
+    if (oidcConsumedRef.current === dedupKey) return;
+    oidcConsumedRef.current = dedupKey;
+    setLoading(true);
+    authApi
+      .oidcCallback(code, state)
+      .then((res) => {
+        setAuth(res.access_token, res.user);
+        message.success(`SSO 登录成功，欢迎 ${res.user.display_name}`);
+        navigate("/", { replace: true });
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [searchParams, setAuth, navigate]);
+
+  const handleOidcLogin = async () => {
+    const res = await authApi.oidcAuthorize();
+    window.location.href = res.authorize_url;
+  };
+
+  const handleRequestReset = async () => {
+    if (!resetUsername.trim()) {
+      message.warning("请输入用户名");
+      return;
+    }
+    setResetSubmitting(true);
+    try {
+      const res = await authApi.requestPasswordReset(resetUsername.trim());
+      if (res.dev_reset_token) {
+        setResetToken(res.dev_reset_token);
+        message.success("已生成一次性重置令牌（开发模式自动填入）");
+      } else {
+        message.success("若账号存在，重置指引已发送，请输入收到的重置令牌");
+      }
+      setResetStep("confirm");
+    } finally {
+      setResetSubmitting(false);
+    }
+  };
+
+  const handleConfirmReset = async () => {
+    if (!resetToken.trim() || resetNewPwd.length < 6) {
+      message.warning("请填写重置令牌及至少 6 位新密码");
+      return;
+    }
+    setResetSubmitting(true);
+    try {
+      await authApi.confirmPasswordReset(resetToken.trim(), resetNewPwd);
+      message.success("密码重置成功，请使用新密码登录");
+      setResetOpen(false);
+      setResetStep("request");
+      setResetToken("");
+      setResetNewPwd("");
+    } finally {
+      setResetSubmitting(false);
+    }
+  };
 
   const handleLogin = async (values: { username: string; password: string }) => {
     setLoading(true);
@@ -46,6 +134,8 @@ export const LoginPage: React.FC = () => {
       setLoading(false);
     }
   };
+
+  const demoLoginVisible = isDemoLoginEnabled();
 
   const fillDemo = (username: string) => {
     setActiveTab("login");
@@ -112,20 +202,43 @@ export const LoginPage: React.FC = () => {
                       </Button>
                     </Form>
 
-                    <div className="mt-5 pt-4 border-t border-slate-100">
-                      <div className="text-xs text-slate-500 mb-2">演示账号一键填入（密码均为 123456）：</div>
-                      <Space wrap>
-                        <Button size="small" onClick={() => fillDemo("student1")}>
-                          演示学生 (student1)
+                    <div className="mt-3 flex items-center justify-between text-xs">
+                      <Button
+                        type="link"
+                        size="small"
+                        className="px-0"
+                        onClick={() => {
+                          setResetStep("request");
+                          setResetOpen(true);
+                        }}
+                      >
+                        忘记密码？
+                      </Button>
+                      {oidcInfo.enabled && (
+                        <Button size="small" icon={<LoginOutlined />} onClick={() => void handleOidcLogin()}>
+                          {oidcInfo.provider_name}
                         </Button>
-                        <Button size="small" onClick={() => fillDemo("teacher1")}>
-                          演示教师 (teacher1)
-                        </Button>
-                        <Button size="small" onClick={() => fillDemo("admin")}>
-                          管理员 (admin)
-                        </Button>
-                      </Space>
+                      )}
                     </div>
+
+                    {oidcInfo.enabled && <Divider className="my-3 text-xs text-slate-400">支持标准 OIDC/PKCE 单点登录</Divider>}
+
+                    {demoLoginVisible && (
+                      <div className="mt-5 pt-4 border-t border-slate-100" data-testid="demo-login-panel">
+                        <div className="text-xs text-slate-500 mb-2">演示账号一键填入（仅开发/演示环境可见）：</div>
+                        <Space wrap>
+                          <Button size="small" onClick={() => fillDemo("student1")}>
+                            演示学生 (student1)
+                          </Button>
+                          <Button size="small" onClick={() => fillDemo("teacher1")}>
+                            演示教师 (teacher1)
+                          </Button>
+                          <Button size="small" onClick={() => fillDemo("admin")}>
+                            管理员 (admin)
+                          </Button>
+                        </Space>
+                      </div>
+                    )}
                   </>
                 ),
               },
@@ -178,6 +291,44 @@ export const LoginPage: React.FC = () => {
           />
         </Card>
       </div>
+
+      <Modal
+        title="自助找回 / 重置登录密码"
+        open={resetOpen}
+        onCancel={() => setResetOpen(false)}
+        footer={null}
+      >
+        {resetStep === "request" ? (
+          <div className="space-y-4">
+            <Input
+              prefix={<UserOutlined />}
+              placeholder="请输入您的登录用户名"
+              value={resetUsername}
+              onChange={(e) => setResetUsername(e.target.value)}
+            />
+            <Button type="primary" block loading={resetSubmitting} onClick={() => void handleRequestReset()}>
+              获取一次性重置凭证
+            </Button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <Input
+              placeholder="粘贴一次性重置令牌"
+              value={resetToken}
+              onChange={(e) => setResetToken(e.target.value)}
+            />
+            <Input.Password
+              prefix={<LockOutlined />}
+              placeholder="设置新密码（至少 6 位）"
+              value={resetNewPwd}
+              onChange={(e) => setResetNewPwd(e.target.value)}
+            />
+            <Button type="primary" block loading={resetSubmitting} onClick={() => void handleConfirmReset()}>
+              确认重置密码
+            </Button>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 };

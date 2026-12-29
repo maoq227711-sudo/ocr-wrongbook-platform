@@ -8,12 +8,12 @@ from fastapi.testclient import TestClient
 from app.core.rate_limit import SlidingWindowRateLimiter, rate_limiter
 from app.infra.cache import get_cache
 from app.services.ocr_pipeline import run_ocr_on_bytes
-from tests.conftest import register_and_login
+from tests.conftest import create_admin_headers, register_and_login
 
 
 def test_observability_headers_and_system_metrics(client: TestClient) -> None:
-    """验证每个响应均注入 X-Request-ID 与 X-Response-Time-Ms，且监控接口返回完整指标快照。"""
-    headers = register_and_login(client, "obs_student", role="student")
+    """验证每个响应均注入 X-Request-ID 与 X-Response-Time-Ms，且管理员访问监控接口返回完整指标快照。"""
+    admin_headers = create_admin_headers(client, "obs_admin")
 
     resp = client.get("/api/v1/health")
     assert resp.status_code == 200
@@ -21,7 +21,7 @@ def test_observability_headers_and_system_metrics(client: TestClient) -> None:
     assert float(resp.headers.get("X-Response-Time-Ms", "-1")) >= 0.0
     assert resp.json()["data"]["cache_backend"] in {"local", "redis"}
 
-    m_resp = client.get("/api/v1/metrics/system", headers=headers)
+    m_resp = client.get("/api/v1/metrics/system", headers=admin_headers)
     assert m_resp.status_code == 200, m_resp.text
     data = m_resp.json()["data"]
     assert data["runtime"]["cache_backend"] in {"local", "redis"}

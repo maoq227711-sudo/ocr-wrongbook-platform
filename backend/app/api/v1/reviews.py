@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.response import BusinessException, ERR_NOT_FOUND, ok
 from app.core.security import assert_owner_or_admin, get_current_user, sign_file_url
 from app.core.tenant import get_user_tenant_id
+from app.core.time_utils import utcnow_naive
 from app.infra.cache import invalidate_user_analytics_cache
 from app.infra.database import get_db
 from app.models.question import WrongQuestion
@@ -28,8 +29,11 @@ def get_today_reviews(
     current_user: User = Depends(get_current_user),
 ) -> dict:
     """按到期时间升序返回今日待复习错题列表。"""
-    now = datetime.utcnow()
-    stmt = select(WrongQuestion).where(WrongQuestion.user_id == current_user.id)
+    now = utcnow_naive()
+    stmt = select(WrongQuestion).where(
+        WrongQuestion.user_id == current_user.id,
+        WrongQuestion.deleted_at.is_(None),
+    )
     if subject:
         stmt = stmt.where(WrongQuestion.subject == subject.strip())
 
@@ -73,7 +77,7 @@ def submit_review(
 ) -> dict:
     """基于艾宾浩斯遗忘曲线更新错题下次复习时间与掌握度并写入打卡日志。"""
     question = db.get(WrongQuestion, payload.question_id)
-    if question is None:
+    if question is None or question.deleted_at is not None:
         raise BusinessException("错题不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_owner_or_admin(question.user_id, current_user)
 
@@ -81,12 +85,14 @@ def submit_review(
     db.add(log)
     db.commit()
     db.refresh(question)
-    invalidate_user_analytics_cache(current_user.id)
+    owner_user = question.user if getattr(question, "user", None) is not None else current_user
+    owner_tid = get_user_tenant_id(owner_user)
+    invalidate_user_analytics_cache(question.user_id, tenant_id=owner_tid)
 
     q_dict = QuestionOut.model_validate(question).model_dump(mode="json")
     q_dict["source_img_url"] = sign_file_url(
         q_dict.get("source_img_url"),
-        tenant_id=get_user_tenant_id(current_user),
+        tenant_id=owner_tid,
         user_id=question.user_id,
     )
     return ok(

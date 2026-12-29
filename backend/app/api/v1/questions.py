@@ -42,7 +42,7 @@ from app.services.question_service import (
     resolve_owner_tenant_id,
     serialize_question,
 )
-from app.services.vector_index import get_retriever
+from app.services.vector_index import get_retriever, sync_question_embedding
 
 router = APIRouter(prefix="/questions", tags=["错题本管理"])
 
@@ -83,7 +83,11 @@ def ai_suggest(
     if payload.mode == "custom_api" and not (payload.api_key or "").strip():
         raise BusinessException("使用自定义 API Key 模式时必须填写有效的 API Key", code=ERR_VALIDATION, http_status=400)
 
-    tags = list(db.scalars(select(KnowledgeTag).where(KnowledgeTag.subject == payload.subject.strip())).all())
+    tag_stmt = select(KnowledgeTag).where(KnowledgeTag.subject == payload.subject.strip())
+    if current_user.role != "admin":
+        my_tid = get_user_tenant_id(current_user)
+        tag_stmt = tag_stmt.where(or_(KnowledgeTag.tenant_id.is_(None), KnowledgeTag.tenant_id == my_tid))
+    tags = list(db.scalars(tag_stmt).all())
     tag_dicts = [{"id": t.id, "name": t.name} for t in tags]
 
     image_bytes: bytes | None = None
@@ -251,12 +255,15 @@ def create_question(
         created_at=now,
         updated_at=now,
     )
-    question.tags = load_valid_tags(db, payload.tag_ids)
+    tag_scope = None if current_user.role == "admin" else get_user_tenant_id(current_user)
+    question.tags = load_valid_tags(db, payload.tag_ids, tenant_id=tag_scope)
 
     db.add(question)
+    db.flush()
+    sync_question_embedding(db, question)
     db.commit()
     db.refresh(question)
-    invalidate_user_analytics_cache(current_user.id)
+    invalidate_user_analytics_cache(current_user.id, tenant_id=get_user_tenant_id(current_user))
 
     return ok(
         {
@@ -284,8 +291,8 @@ def list_questions(
     current_user: User = Depends(get_current_user),
 ) -> dict:
     """支持按学科、多级知识点树、题型、错因、掌握度及关键词组合筛选错题。"""
-    stmt = select(WrongQuestion)
-    count_stmt = select(func.count(func.distinct(WrongQuestion.id)))
+    stmt = select(WrongQuestion).where(WrongQuestion.deleted_at.is_(None))
+    count_stmt = select(func.count(func.distinct(WrongQuestion.id))).where(WrongQuestion.deleted_at.is_(None))
 
     if current_user.role != "admin":
         stmt = stmt.where(WrongQuestion.user_id == current_user.id)
@@ -356,6 +363,39 @@ def list_questions(
     )
 
 
+@router.get("/trash", summary="获取软删除错题回收站列表")
+def list_deleted_questions(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """分页返回当前用户（或管理员全局）已软删除的错题，支持一键恢复或永久物理删除。"""
+    stmt = select(WrongQuestion).where(WrongQuestion.deleted_at.is_not(None))
+    count_stmt = select(func.count(WrongQuestion.id)).where(WrongQuestion.deleted_at.is_not(None))
+    if current_user.role != "admin":
+        stmt = stmt.where(WrongQuestion.user_id == current_user.id)
+        count_stmt = count_stmt.where(WrongQuestion.user_id == current_user.id)
+
+    total = int(db.scalar(count_stmt) or 0)
+    rows = list(
+        db.scalars(
+            stmt.options(joinedload(WrongQuestion.user))
+            .order_by(WrongQuestion.deleted_at.desc(), WrongQuestion.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .unique()
+        .all()
+    )
+    items = []
+    for r in rows:
+        item = serialize_question(r, tenant_id=resolve_owner_tenant_id(r, current_user))
+        item["deleted_at"] = r.deleted_at.isoformat() if r.deleted_at else None
+        items.append(item)
+    return ok({"items": items, "total": total, "page": page, "page_size": page_size})
+
+
 @router.get("/{question_id}", summary="获取单道错题详情")
 def get_question(
     question_id: int,
@@ -364,7 +404,7 @@ def get_question(
 ) -> dict:
     """获取错题详情（学生严格本人隔离，教师严格同租户只读并脱敏学生个人笔记）。"""
     question = db.get(WrongQuestion, question_id)
-    if question is None:
+    if question is None or question.deleted_at is not None:
         raise BusinessException("错题不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_question_read_access(question, current_user)
     mask_note = current_user.role == "teacher" and question.user_id != current_user.id
@@ -386,7 +426,7 @@ def get_similar_wrong_questions(
 ) -> dict:
     """在本人同科目错题库中检索语义/词项最接近的 Top K 同类错题，支撑举一反三串联复习。"""
     question = db.get(WrongQuestion, question_id)
-    if question is None:
+    if question is None or question.deleted_at is not None:
         raise BusinessException("错题不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_owner_or_admin(question.user_id, current_user)
 
@@ -411,7 +451,7 @@ def update_question(
 ) -> dict:
     """编辑题干、解析、错因、笔记、掌握度或知识点标签。"""
     question = db.get(WrongQuestion, question_id)
-    if question is None:
+    if question is None or question.deleted_at is not None:
         raise BusinessException("错题不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_owner_or_admin(question.user_id, current_user)
 
@@ -431,14 +471,17 @@ def update_question(
     if payload.mastery_level is not None:
         question.mastery_level = payload.mastery_level
     if payload.tag_ids is not None:
-        question.tags = load_valid_tags(db, payload.tag_ids)
+        tag_scope = None if current_user.role == "admin" else resolve_owner_tenant_id(question, current_user)
+        question.tags = load_valid_tags(db, payload.tag_ids, tenant_id=tag_scope)
 
     question.updated_at = utcnow_naive()
+    sync_question_embedding(db, question)
     db.commit()
     db.refresh(question)
-    invalidate_user_analytics_cache(question.user_id)
+    owner_tid = resolve_owner_tenant_id(question, current_user)
+    invalidate_user_analytics_cache(question.user_id, tenant_id=owner_tid)
     return ok(
-        serialize_question(question, tenant_id=resolve_owner_tenant_id(question, current_user)),
+        serialize_question(question, tenant_id=owner_tid),
         message="错题更新成功",
     )
 
@@ -452,7 +495,7 @@ def upload_question_image(
 ) -> dict:
     """为错题补充或替换原题裁剪图片（严格归属校验 + PIL 安全转码 PNG + 联动清理旧孤儿图）。"""
     question = db.get(WrongQuestion, question_id)
-    if question is None:
+    if question is None or question.deleted_at is not None:
         raise BusinessException("错题不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_owner_or_admin(question.user_id, current_user)
 
@@ -476,9 +519,10 @@ def upload_question_image(
     if old_img_url and old_img_url != img_url:
         cleanup_orphan_image_if_unreferenced(db, old_img_url, context_id=question_id)
 
-    invalidate_user_analytics_cache(question.user_id)
+    owner_tid = resolve_owner_tenant_id(question, current_user)
+    invalidate_user_analytics_cache(question.user_id, tenant_id=owner_tid)
     return ok(
-        serialize_question(question, tenant_id=resolve_owner_tenant_id(question, current_user)),
+        serialize_question(question, tenant_id=owner_tid),
         message="错题原题图片已保存，AI 检索与复习将实时同步展示",
     )
 
@@ -492,7 +536,7 @@ def increment_wrong_count(
 ) -> dict:
     """查重命中后引导用户合并至历史错题：数据库级原子自增 wrong_count 并重置艾宾浩斯遗忘曲线周期。"""
     question = db.get(WrongQuestion, question_id)
-    if question is None:
+    if question is None or question.deleted_at is not None:
         raise BusinessException("错题不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_owner_or_admin(question.user_id, current_user)
 
@@ -502,32 +546,68 @@ def increment_wrong_count(
         error_reason=payload.error_reason,
         note_text=payload.note_text,
     )
-    invalidate_user_analytics_cache(question.user_id)
+    owner_tid = resolve_owner_tenant_id(question, current_user)
+    invalidate_user_analytics_cache(question.user_id, tenant_id=owner_tid)
     return ok(
-        serialize_question(question, tenant_id=resolve_owner_tenant_id(question, current_user)),
+        serialize_question(question, tenant_id=owner_tid),
         message="已累加历史错题频次",
     )
 
 
-@router.delete("/{question_id}", summary="彻底删除错题（联动清理 DB、独占原图、Agent 记忆与缓存）")
-def delete_question(
+@router.post("/{question_id}/restore", summary="从回收站恢复已软删除的错题")
+def restore_question(
     question_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """四层联动硬删除本人错题：数据库记录、无引用独占磁盘原图、Agent 会话记忆及学情缓存。"""
+    """将回收站中的软删除错题恢复至错题本正常列表并刷新学情缓存。"""
+    question = db.get(WrongQuestion, question_id)
+    if question is None or question.deleted_at is None:
+        raise BusinessException("回收站中未找到该错题", code=ERR_NOT_FOUND, http_status=404)
+    assert_owner_or_admin(question.user_id, current_user)
+
+    question.deleted_at = None
+    question.updated_at = utcnow_naive()
+    sync_question_embedding(db, question)
+    db.commit()
+    db.refresh(question)
+    owner_tid = resolve_owner_tenant_id(question, current_user)
+    invalidate_user_analytics_cache(question.user_id, tenant_id=owner_tid)
+    return ok(
+        serialize_question(question, tenant_id=owner_tid),
+        message="错题已从回收站恢复",
+    )
+
+
+@router.delete("/{question_id}", summary="删除错题（默认软删除进回收站；permanent=true 彻底物理删除）")
+def delete_question(
+    question_id: int,
+    permanent: bool = Query(default=False, description="是否永久物理删除（true 释放数据库与独占磁盘原图）"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """默认执行软删除移入回收站（同步清理 Agent 记忆与缓存）；传入 permanent=true 时四层彻底物理删除。"""
     question = db.get(WrongQuestion, question_id)
     if question is None:
         raise BusinessException("错题不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_owner_or_admin(question.user_id, current_user)
 
     owner_id = question.user_id
+    owner_tid = resolve_owner_tenant_id(question, current_user)
     raw_img_url = question.source_img_url
 
-    db.delete(question)
-    db.commit()
+    if permanent:
+        db.delete(question)
+        db.commit()
+        cleanup_orphan_image_if_unreferenced(db, raw_img_url, context_id=question_id)
+        agent_memory_store.purge_question(user_id=owner_id, question_id=question_id)
+        invalidate_user_analytics_cache(owner_id, tenant_id=owner_tid)
+        return ok({"deleted_id": question_id, "soft_deleted": False}, message="错题已彻底删除")
 
-    cleanup_orphan_image_if_unreferenced(db, raw_img_url, context_id=question_id)
+    if question.deleted_at is None:
+        question.deleted_at = utcnow_naive()
+        question.updated_at = utcnow_naive()
+        db.commit()
     agent_memory_store.purge_question(user_id=owner_id, question_id=question_id)
-    invalidate_user_analytics_cache(owner_id)
-    return ok({"deleted_id": question_id}, message="错题已彻底删除")
+    invalidate_user_analytics_cache(owner_id, tenant_id=owner_tid)
+    return ok({"deleted_id": question_id, "soft_deleted": True}, message="错题已移入回收站，可随时恢复")

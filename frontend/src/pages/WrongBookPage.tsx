@@ -1,7 +1,8 @@
 /** 我的错题本主容器：管理筛选查询、分页状态、组卷篮联动与编辑/录题/AI 辅助浮层编排 */
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Card, Empty, Pagination, Spin, message } from "antd";
+import { Button, Card, Drawer, Empty, List, Pagination, Popconfirm, Space, Spin, Tag, message } from "antd";
+import { DeleteOutlined, RestOutlined, RollbackOutlined } from "@ant-design/icons";
 import { isHandledApiError } from "../api/client";
 import { questionApi, tagApi } from "../api/endpoints";
 import { AiAssistantModal } from "../components/AiAssistantModal";
@@ -59,6 +60,32 @@ export const WrongBookPage: React.FC = () => {
   const [manualNote, setManualNote] = useState("");
   const [manualImageFile, setManualImageFile] = useState<File | null>(null);
   const [manualSaving, setManualSaving] = useState(false);
+
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashItems, setTrashItems] = useState<Array<WrongQuestion & { deleted_at?: string | null }>>([]);
+
+  const loadTrash = useCallback(async () => {
+    setTrashLoading(true);
+    try {
+      const res = await questionApi.trash({ page: 1, page_size: 50 });
+      setTrashItems(res.items);
+    } finally {
+      setTrashLoading(false);
+    }
+  }, []);
+
+  const handleRestore = async (id: number) => {
+    await questionApi.restore(id);
+    message.success("错题已恢复至错题本");
+    await Promise.all([loadTrash(), loadQuestions(page, keyword)]);
+  };
+
+  const handlePermanentDelete = async (id: number) => {
+    await questionApi.remove(id, true);
+    message.success("错题已彻底物理删除");
+    await loadTrash();
+  };
 
   const loadQuestions = useCallback(
     async (targetPage: number, effectiveKw: string) => {
@@ -233,6 +260,18 @@ export const WrongBookPage: React.FC = () => {
 
   return (
     <div className="space-y-5">
+      <div className="flex justify-end">
+        <Button
+          size="small"
+          icon={<RestOutlined />}
+          onClick={() => {
+            setTrashOpen(true);
+            void loadTrash();
+          }}
+        >
+          错题回收站
+        </Button>
+      </div>
       <WrongBookFilterBar
         subject={subject}
         tagId={tagId}
@@ -382,6 +421,57 @@ export const WrongBookPage: React.FC = () => {
         onNoteChange={setManualNote}
         onImageFileChange={setManualImageFile}
       />
+
+      <Drawer
+        title="错题软删除回收站"
+        width={560}
+        open={trashOpen}
+        onClose={() => setTrashOpen(false)}
+      >
+        <Spin spinning={trashLoading}>
+          {trashItems.length === 0 ? (
+            <Empty description="回收站为空" />
+          ) : (
+            <List
+              dataSource={trashItems}
+              renderItem={(item) => (
+                <List.Item
+                  actions={[
+                    <Button
+                      key="restore"
+                      size="small"
+                      type="link"
+                      icon={<RollbackOutlined />}
+                      onClick={() => void handleRestore(item.id)}
+                    >
+                      恢复
+                    </Button>,
+                    <Popconfirm
+                      key="perm"
+                      title="彻底删除后不可恢复并清理独占原图，确认继续？"
+                      onConfirm={() => void handlePermanentDelete(item.id)}
+                    >
+                      <Button size="small" type="link" danger icon={<DeleteOutlined />}>
+                        永久删除
+                      </Button>
+                    </Popconfirm>,
+                  ]}
+                >
+                  <List.Item.Meta
+                    title={
+                      <Space>
+                        <Tag color="blue">{item.subject}</Tag>
+                        <span className="text-sm">{item.stem_text.slice(0, 60)}</span>
+                      </Space>
+                    }
+                    description={`删除时间：${item.deleted_at || "-"}`}
+                  />
+                </List.Item>
+              )}
+            />
+          )}
+        </Spin>
+      </Drawer>
     </div>
   );
 };

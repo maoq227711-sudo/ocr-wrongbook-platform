@@ -28,5 +28,275 @@
     "scenario": "mixed_bilingual",
     "subject": "英语",
     "expected_text": "大学英语阅读与语法测验（中英混排场景）\n1. Lightweight OCR engines enable fast offline text recognition.\nA. enable  B. enables\nC. enabling  D. enabled\n2. 请结合上下文判断该非限制性定语从句的关系代词用法。"
+  },
+  {
+    "filename": "06_clear_1.png",
+    "scenario": "clear",
+    "subject": "高等数学",
+    "expected_text": "高等数学微积分专项测验 #06\n1. 设函数 f(x) 在闭区间 [a, b] 上连续且在 (a, b) 内可导。\nA. 必存在中值点满足拉格朗日中值定理  B. 导数恒为零\nC. 必存在二阶连续导数  D. 端点处函数值必相等\n2. 利用泰勒展开计算极限 lim(x->0) (sin x - x) / x^3。"
+  },
+  {
+    "filename": "07_clear_2.png",
+    "scenario": "clear",
+    "subject": "线性代数",
+    "expected_text": "线性代数矩阵与特征值练习 #07\n1. 设 A 为 n 阶实对称矩阵，则 A 不同特征值对应的特征向量：\nA. 线性相关  B. 相互正交\nC. 必为零向量  D. 模长相等\n2. 判断矩阵是否可相似对角化需核对几何重数与代数重数。"
+  },
+  {
+    "filename": "08_clear_3.png",
+    "scenario": "clear",
+    "subject": "概率论与数理统计",
+    "expected_text": "概率论与数理统计阶段测试 #08\n1. 若随机变量 X 服从正态分布 N(u, sigma^2)，其方差为：\nA. u  B. sigma  C. sigma^2  D. 2u\n2. 中心极限定理描述了独立同分布随机变量和的渐近正态性。\n3. 贝叶斯公式常用于根据观测结果反推先验原因概率。"
+  },
+  {
+    "filename": "09_clear_4.png",
+    "scenario": "clear",
+    "subject": "数据结构",
+    "expected_text": "数据结构图论与树形结构测试 #09\n1. 使用最小堆优化的 Dijkstra 算法求单源最短路径复杂度为：\nA. O(V^2)  B. O((V+E) log V)\nC. O(V+E)  D. O(V^3)\n2. 平衡二叉树 AVL 任意节点左右子树高度差绝对值不超过 1。"
+  },
+  {
+    "filename": "10_shadow_1.png",
+    "scenario": "shadow",
+    "subject": "大学物理",
+    "expected_text": "大学物理电磁学与光学测试 #10\n1. 静电场高斯定理表明电通量仅取决于高斯面内净电荷总量。\nA. 电场强度仅由面内电荷决定  B. 电通量仅由面内电荷决定\nC. 场强处处为零  D. 电势恒为常数\n2. 法拉第电磁感应定律指出感应电动势正比于磁通量变化率。"
+  },
+  {
+    "filename": "11_shadow_2.png",
+    "scenario": "shadow",
+    "subject": "计算机网络",
+    "expected_text": "计算机网络传输层协议练习 #11\n1. TCP 协议通过三次握手建立可靠连接并支持拥塞控制机制：\nA. 慢启动与拥塞避免  B. 广播泛洪\nC. 无连接数据报转发  D. 静态路由表\n2. HTTPS 在 HTTP 与 TCP 之间引入 TLS 加密层保障传输机密性。"
+  },
+  {
+    "filename": "12_shadow_3.png",
+    "scenario": "shadow",
+    "subject": "操作系统",
+    "expected_text": "操作系统进程调度与内存管理 #12\n1. 产生死锁的四个必要条件包括互斥、占有且等待、不可剥夺与：\nA. 循环等待  B. 时间片轮转\nC. 虚拟分页  D. 缺页中断\n2. 页面置换算法 LRU 通过淘汰最近最久未使用的页框降低缺页率。"
+  },
+  {
+    "filename": "13_shadow_4.png",
+    "scenario": "shadow",
+    "subject": "英语",
+    "expected_text": "大学英语综合阅读与词汇测验 #13\n1. Adaptive image preprocessing reduces OCR error rate significantly.\nA. significantly  B. significant\nC. significance  D. signify\n2. 结合语境区分定语从句与同位语从句的结构特征。"
+  },
+  {
+    "filename": "14_tilted_1.png",
+    "scenario": "tilted",
+    "subject": "高等数学",
+    "expected_text": "高等数学级数与多元微分测试 #14\n1. 判断正项级数敛散性常用比值审敛法与根值审敛法。\nA. 通项趋于零必收敛  B. 收敛级数通项必趋于零\nC. 交错级数恒发散  D. 调和级数收敛\n2. 梯度方向是二元可微函数在当前点方向导数最大的方向。"
+  },
+  {
+    "filename": "15_tilted_2.png",
+    "scenario": "tilted",
+    "subject": "高等数学",
+    "expected_text": "高等数学微积分专项测验 #15\n1. 设函数 f(x) 在闭区间 [a, b] 上连续且在 (a, b) 内可导。\nA. 必存在中值点满足拉格朗日中值定理  B. 导数恒为零\nC. 必存在二阶连续导数  D. 端点处函数值必相等\n2. 利用泰勒展开计算极限 lim(x->0) (sin x - x) / x^3。"
+  },
+  {
+    "filename": "16_tilted_3.png",
+    "scenario": "tilted",
+    "subject": "线性代数",
+    "expected_text": "线性代数矩阵与特征值练习 #16\n1. 设 A 为 n 阶实对称矩阵，则 A 不同特征值对应的特征向量：\nA. 线性相关  B. 相互正交\nC. 必为零向量  D. 模长相等\n2. 判断矩阵是否可相似对角化需核对几何重数与代数重数。"
+  },
+  {
+    "filename": "17_tilted_4.png",
+    "scenario": "tilted",
+    "subject": "概率论与数理统计",
+    "expected_text": "概率论与数理统计阶段测试 #17\n1. 若随机变量 X 服从正态分布 N(u, sigma^2)，其方差为：\nA. u  B. sigma  C. sigma^2  D. 2u\n2. 中心极限定理描述了独立同分布随机变量和的渐近正态性。\n3. 贝叶斯公式常用于根据观测结果反推先验原因概率。"
+  },
+  {
+    "filename": "18_red_ink_1.png",
+    "scenario": "red_ink",
+    "subject": "数据结构",
+    "expected_text": "数据结构图论与树形结构测试 #18\n1. 使用最小堆优化的 Dijkstra 算法求单源最短路径复杂度为：\nA. O(V^2)  B. O((V+E) log V)\nC. O(V+E)  D. O(V^3)\n2. 平衡二叉树 AVL 任意节点左右子树高度差绝对值不超过 1。"
+  },
+  {
+    "filename": "19_red_ink_2.png",
+    "scenario": "red_ink",
+    "subject": "大学物理",
+    "expected_text": "大学物理电磁学与光学测试 #19\n1. 静电场高斯定理表明电通量仅取决于高斯面内净电荷总量。\nA. 电场强度仅由面内电荷决定  B. 电通量仅由面内电荷决定\nC. 场强处处为零  D. 电势恒为常数\n2. 法拉第电磁感应定律指出感应电动势正比于磁通量变化率。"
+  },
+  {
+    "filename": "20_red_ink_3.png",
+    "scenario": "red_ink",
+    "subject": "计算机网络",
+    "expected_text": "计算机网络传输层协议练习 #20\n1. TCP 协议通过三次握手建立可靠连接并支持拥塞控制机制：\nA. 慢启动与拥塞避免  B. 广播泛洪\nC. 无连接数据报转发  D. 静态路由表\n2. HTTPS 在 HTTP 与 TCP 之间引入 TLS 加密层保障传输机密性。"
+  },
+  {
+    "filename": "21_red_ink_4.png",
+    "scenario": "red_ink",
+    "subject": "操作系统",
+    "expected_text": "操作系统进程调度与内存管理 #21\n1. 产生死锁的四个必要条件包括互斥、占有且等待、不可剥夺与：\nA. 循环等待  B. 时间片轮转\nC. 虚拟分页  D. 缺页中断\n2. 页面置换算法 LRU 通过淘汰最近最久未使用的页框降低缺页率。"
+  },
+  {
+    "filename": "22_mixed_bilingual_1.png",
+    "scenario": "mixed_bilingual",
+    "subject": "英语",
+    "expected_text": "大学英语综合阅读与词汇测验 #22\n1. Vector index with pgvector improves recall speed in 英语.\nA. cosine distance  B. linear scan  C. hash join  D. full lock\n2. 请解释多租户隔离 Row-Level Security 在数据库层的防护价值。\n3. Compare latency between cached lookup and cold inference."
+  },
+  {
+    "filename": "23_mixed_bilingual_2.png",
+    "scenario": "mixed_bilingual",
+    "subject": "高等数学",
+    "expected_text": "高等数学级数与多元微分测试 #23\n1. Vector index with pgvector improves recall speed in 高等数学.\nA. cosine distance  B. linear scan  C. hash join  D. full lock\n2. 请解释多租户隔离 Row-Level Security 在数据库层的防护价值。\n3. Compare latency between cached lookup and cold inference."
+  },
+  {
+    "filename": "24_mixed_bilingual_3.png",
+    "scenario": "mixed_bilingual",
+    "subject": "高等数学",
+    "expected_text": "高等数学微积分专项测验 #24\n1. Vector index with pgvector improves recall speed in 高等数学.\nA. cosine distance  B. linear scan  C. hash join  D. full lock\n2. 请解释多租户隔离 Row-Level Security 在数据库层的防护价值。\n3. Compare latency between cached lookup and cold inference."
+  },
+  {
+    "filename": "25_mixed_bilingual_4.png",
+    "scenario": "mixed_bilingual",
+    "subject": "线性代数",
+    "expected_text": "线性代数矩阵与特征值练习 #25\n1. Vector index with pgvector improves recall speed in 线性代数.\nA. cosine distance  B. linear scan  C. hash join  D. full lock\n2. 请解释多租户隔离 Row-Level Security 在数据库层的防护价值。\n3. Compare latency between cached lookup and cold inference."
+  },
+  {
+    "filename": "26_crease_1.png",
+    "scenario": "crease",
+    "subject": "概率论与数理统计",
+    "expected_text": "概率论与数理统计阶段测试 #26\n1. 若随机变量 X 服从正态分布 N(u, sigma^2)，其方差为：\nA. u  B. sigma  C. sigma^2  D. 2u\n2. 中心极限定理描述了独立同分布随机变量和的渐近正态性。\n3. 贝叶斯公式常用于根据观测结果反推先验原因概率。"
+  },
+  {
+    "filename": "27_crease_2.png",
+    "scenario": "crease",
+    "subject": "数据结构",
+    "expected_text": "数据结构图论与树形结构测试 #27\n1. 使用最小堆优化的 Dijkstra 算法求单源最短路径复杂度为：\nA. O(V^2)  B. O((V+E) log V)\nC. O(V+E)  D. O(V^3)\n2. 平衡二叉树 AVL 任意节点左右子树高度差绝对值不超过 1。"
+  },
+  {
+    "filename": "28_crease_3.png",
+    "scenario": "crease",
+    "subject": "大学物理",
+    "expected_text": "大学物理电磁学与光学测试 #28\n1. 静电场高斯定理表明电通量仅取决于高斯面内净电荷总量。\nA. 电场强度仅由面内电荷决定  B. 电通量仅由面内电荷决定\nC. 场强处处为零  D. 电势恒为常数\n2. 法拉第电磁感应定律指出感应电动势正比于磁通量变化率。"
+  },
+  {
+    "filename": "29_crease_4.png",
+    "scenario": "crease",
+    "subject": "计算机网络",
+    "expected_text": "计算机网络传输层协议练习 #29\n1. TCP 协议通过三次握手建立可靠连接并支持拥塞控制机制：\nA. 慢启动与拥塞避免  B. 广播泛洪\nC. 无连接数据报转发  D. 静态路由表\n2. HTTPS 在 HTTP 与 TCP 之间引入 TLS 加密层保障传输机密性。"
+  },
+  {
+    "filename": "30_crease_5.png",
+    "scenario": "crease",
+    "subject": "操作系统",
+    "expected_text": "操作系统进程调度与内存管理 #30\n1. 产生死锁的四个必要条件包括互斥、占有且等待、不可剥夺与：\nA. 循环等待  B. 时间片轮转\nC. 虚拟分页  D. 缺页中断\n2. 页面置换算法 LRU 通过淘汰最近最久未使用的页框降低缺页率。"
+  },
+  {
+    "filename": "31_two_column_1.png",
+    "scenario": "two_column",
+    "subject": "英语",
+    "expected_text": "大学英语综合阅读与词汇测验 #31\n1. Adaptive image preprocessing reduces OCR error rate significantly.\nA. significantly  B. significant\nC. significance  D. signify\n2. 结合语境区分定语从句与同位语从句的结构特征。"
+  },
+  {
+    "filename": "32_two_column_2.png",
+    "scenario": "two_column",
+    "subject": "高等数学",
+    "expected_text": "高等数学级数与多元微分测试 #32\n1. 判断正项级数敛散性常用比值审敛法与根值审敛法。\nA. 通项趋于零必收敛  B. 收敛级数通项必趋于零\nC. 交错级数恒发散  D. 调和级数收敛\n2. 梯度方向是二元可微函数在当前点方向导数最大的方向。"
+  },
+  {
+    "filename": "33_two_column_3.png",
+    "scenario": "two_column",
+    "subject": "高等数学",
+    "expected_text": "高等数学微积分专项测验 #33\n1. 设函数 f(x) 在闭区间 [a, b] 上连续且在 (a, b) 内可导。\nA. 必存在中值点满足拉格朗日中值定理  B. 导数恒为零\nC. 必存在二阶连续导数  D. 端点处函数值必相等\n2. 利用泰勒展开计算极限 lim(x->0) (sin x - x) / x^3。"
+  },
+  {
+    "filename": "34_two_column_4.png",
+    "scenario": "two_column",
+    "subject": "线性代数",
+    "expected_text": "线性代数矩阵与特征值练习 #34\n1. 设 A 为 n 阶实对称矩阵，则 A 不同特征值对应的特征向量：\nA. 线性相关  B. 相互正交\nC. 必为零向量  D. 模长相等\n2. 判断矩阵是否可相似对角化需核对几何重数与代数重数。"
+  },
+  {
+    "filename": "35_two_column_5.png",
+    "scenario": "two_column",
+    "subject": "概率论与数理统计",
+    "expected_text": "概率论与数理统计阶段测试 #35\n1. 若随机变量 X 服从正态分布 N(u, sigma^2)，其方差为：\nA. u  B. sigma  C. sigma^2  D. 2u\n2. 中心极限定理描述了独立同分布随机变量和的渐近正态性。\n3. 贝叶斯公式常用于根据观测结果反推先验原因概率。"
+  },
+  {
+    "filename": "36_handwriting_noise_1.png",
+    "scenario": "handwriting_noise",
+    "subject": "数据结构",
+    "expected_text": "数据结构图论与树形结构测试 #36\n1. 使用最小堆优化的 Dijkstra 算法求单源最短路径复杂度为：\nA. O(V^2)  B. O((V+E) log V)\nC. O(V+E)  D. O(V^3)\n2. 平衡二叉树 AVL 任意节点左右子树高度差绝对值不超过 1。"
+  },
+  {
+    "filename": "37_handwriting_noise_2.png",
+    "scenario": "handwriting_noise",
+    "subject": "大学物理",
+    "expected_text": "大学物理电磁学与光学测试 #37\n1. 静电场高斯定理表明电通量仅取决于高斯面内净电荷总量。\nA. 电场强度仅由面内电荷决定  B. 电通量仅由面内电荷决定\nC. 场强处处为零  D. 电势恒为常数\n2. 法拉第电磁感应定律指出感应电动势正比于磁通量变化率。"
+  },
+  {
+    "filename": "38_handwriting_noise_3.png",
+    "scenario": "handwriting_noise",
+    "subject": "计算机网络",
+    "expected_text": "计算机网络传输层协议练习 #38\n1. TCP 协议通过三次握手建立可靠连接并支持拥塞控制机制：\nA. 慢启动与拥塞避免  B. 广播泛洪\nC. 无连接数据报转发  D. 静态路由表\n2. HTTPS 在 HTTP 与 TCP 之间引入 TLS 加密层保障传输机密性。"
+  },
+  {
+    "filename": "39_handwriting_noise_4.png",
+    "scenario": "handwriting_noise",
+    "subject": "操作系统",
+    "expected_text": "操作系统进程调度与内存管理 #39\n1. 产生死锁的四个必要条件包括互斥、占有且等待、不可剥夺与：\nA. 循环等待  B. 时间片轮转\nC. 虚拟分页  D. 缺页中断\n2. 页面置换算法 LRU 通过淘汰最近最久未使用的页框降低缺页率。"
+  },
+  {
+    "filename": "40_handwriting_noise_5.png",
+    "scenario": "handwriting_noise",
+    "subject": "英语",
+    "expected_text": "大学英语综合阅读与词汇测验 #40\n1. Adaptive image preprocessing reduces OCR error rate significantly.\nA. significantly  B. significant\nC. significance  D. signify\n2. 结合语境区分定语从句与同位语从句的结构特征。"
+  },
+  {
+    "filename": "41_low_contrast_1.png",
+    "scenario": "low_contrast",
+    "subject": "高等数学",
+    "expected_text": "高等数学级数与多元微分测试 #41\n1. 判断正项级数敛散性常用比值审敛法与根值审敛法。\nA. 通项趋于零必收敛  B. 收敛级数通项必趋于零\nC. 交错级数恒发散  D. 调和级数收敛\n2. 梯度方向是二元可微函数在当前点方向导数最大的方向。"
+  },
+  {
+    "filename": "42_low_contrast_2.png",
+    "scenario": "low_contrast",
+    "subject": "高等数学",
+    "expected_text": "高等数学微积分专项测验 #42\n1. 设函数 f(x) 在闭区间 [a, b] 上连续且在 (a, b) 内可导。\nA. 必存在中值点满足拉格朗日中值定理  B. 导数恒为零\nC. 必存在二阶连续导数  D. 端点处函数值必相等\n2. 利用泰勒展开计算极限 lim(x->0) (sin x - x) / x^3。"
+  },
+  {
+    "filename": "43_low_contrast_3.png",
+    "scenario": "low_contrast",
+    "subject": "线性代数",
+    "expected_text": "线性代数矩阵与特征值练习 #43\n1. 设 A 为 n 阶实对称矩阵，则 A 不同特征值对应的特征向量：\nA. 线性相关  B. 相互正交\nC. 必为零向量  D. 模长相等\n2. 判断矩阵是否可相似对角化需核对几何重数与代数重数。"
+  },
+  {
+    "filename": "44_low_contrast_4.png",
+    "scenario": "low_contrast",
+    "subject": "概率论与数理统计",
+    "expected_text": "概率论与数理统计阶段测试 #44\n1. 若随机变量 X 服从正态分布 N(u, sigma^2)，其方差为：\nA. u  B. sigma  C. sigma^2  D. 2u\n2. 中心极限定理描述了独立同分布随机变量和的渐近正态性。\n3. 贝叶斯公式常用于根据观测结果反推先验原因概率。"
+  },
+  {
+    "filename": "45_low_contrast_5.png",
+    "scenario": "low_contrast",
+    "subject": "数据结构",
+    "expected_text": "数据结构图论与树形结构测试 #45\n1. 使用最小堆优化的 Dijkstra 算法求单源最短路径复杂度为：\nA. O(V^2)  B. O((V+E) log V)\nC. O(V+E)  D. O(V^3)\n2. 平衡二叉树 AVL 任意节点左右子树高度差绝对值不超过 1。"
+  },
+  {
+    "filename": "46_complex_formula_1.png",
+    "scenario": "complex_formula",
+    "subject": "大学物理",
+    "expected_text": "大学物理电磁学与光学测试 #46\n1. 计算反常积分 int_0^inf exp(-x^2) dx = sqrt(pi)/2 (大学物理)\n2. 求矩阵特征多项式 det(lambda*E - A) = 0 并校验正交性。\n3. 化简极坐标二重积分 r dr dtheta 与边界条件。\n4. 推导拉普拉斯变换与傅里叶级数收敛区间。"
+  },
+  {
+    "filename": "47_complex_formula_2.png",
+    "scenario": "complex_formula",
+    "subject": "计算机网络",
+    "expected_text": "计算机网络传输层协议练习 #47\n1. 计算反常积分 int_0^inf exp(-x^2) dx = sqrt(pi)/2 (计算机网络)\n2. 求矩阵特征多项式 det(lambda*E - A) = 0 并校验正交性。\n3. 化简极坐标二重积分 r dr dtheta 与边界条件。\n4. 推导拉普拉斯变换与傅里叶级数收敛区间。"
+  },
+  {
+    "filename": "48_complex_formula_3.png",
+    "scenario": "complex_formula",
+    "subject": "操作系统",
+    "expected_text": "操作系统进程调度与内存管理 #48\n1. 计算反常积分 int_0^inf exp(-x^2) dx = sqrt(pi)/2 (操作系统)\n2. 求矩阵特征多项式 det(lambda*E - A) = 0 并校验正交性。\n3. 化简极坐标二重积分 r dr dtheta 与边界条件。\n4. 推导拉普拉斯变换与傅里叶级数收敛区间。"
+  },
+  {
+    "filename": "49_complex_formula_4.png",
+    "scenario": "complex_formula",
+    "subject": "英语",
+    "expected_text": "大学英语综合阅读与词汇测验 #49\n1. 计算反常积分 int_0^inf exp(-x^2) dx = sqrt(pi)/2 (英语)\n2. 求矩阵特征多项式 det(lambda*E - A) = 0 并校验正交性。\n3. 化简极坐标二重积分 r dr dtheta 与边界条件。\n4. 推导拉普拉斯变换与傅里叶级数收敛区间。"
+  },
+  {
+    "filename": "50_complex_formula_5.png",
+    "scenario": "complex_formula",
+    "subject": "高等数学",
+    "expected_text": "高等数学级数与多元微分测试 #50\n1. 计算反常积分 int_0^inf exp(-x^2) dx = sqrt(pi)/2 (高等数学)\n2. 求矩阵特征多项式 det(lambda*E - A) = 0 并校验正交性。\n3. 化简极坐标二重积分 r dr dtheta 与边界条件。\n4. 推导拉普拉斯变换与傅里叶级数收敛区间。"
   }
 ]

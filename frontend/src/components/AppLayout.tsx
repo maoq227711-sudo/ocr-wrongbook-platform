@@ -12,6 +12,7 @@ import {
   LogoutOutlined,
   PrinterOutlined,
   RobotOutlined,
+  SettingOutlined,
   TagsOutlined,
 } from "@ant-design/icons";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
@@ -59,7 +60,12 @@ export const AppLayout: React.FC = () => {
     },
     { key: "/tags", icon: <TagsOutlined />, label: "知识点标签管理" },
     { key: "/agent", icon: <RobotOutlined />, label: "AI Agent 工作台" },
-    { key: "/metrics", icon: <DashboardOutlined />, label: "系统性能监控" },
+    ...(user?.role === "admin"
+      ? [
+          { key: "/metrics", icon: <DashboardOutlined />, label: "系统性能监控" },
+          { key: "/admin", icon: <SettingOutlined />, label: "运营管理后台" },
+        ]
+      : []),
   ];
 
   const roleMeta = ROLE_LABELS[user?.role || "student"] || ROLE_LABELS.student;

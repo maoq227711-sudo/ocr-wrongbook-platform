@@ -204,13 +204,24 @@ def get_cache() -> CacheBackend:
     return LocalTTLCache(max_entries=settings.CACHE_MAX_ENTRIES)
 
 
-def invalidate_user_analytics_cache(user_id: int) -> None:
-    """Cache-Aside 写后失效策略：错题或复习变更时精准清理该用户学情看板与教师班级排行缓存。"""
+def invalidate_user_analytics_cache(user_id: int, tenant_id: str | None = None) -> None:
+    """Cache-Aside 写后失效策略：错题或复习变更时仅精准清理该用户与所属租户的学情/班级排行缓存。"""
     cache = get_cache()
     cache.delete_prefix(f"analytics:overview:{user_id}:")
-    cache.delete_prefix("analytics:class_top:")
+    if tenant_id and tenant_id.strip():
+        clean_tid = tenant_id.strip().lower()
+        cache.delete_prefix(f"analytics:class_top:{clean_tid}:")
+        cache.delete_prefix("analytics:class_top:GLOBAL:")
+    else:
+        cache.delete_prefix("analytics:class_top:")
 
 
-def invalidate_tags_cache() -> None:
-    """知识点标签增删时清理标签树缓存。"""
-    get_cache().delete_prefix("tags:")
+def invalidate_tags_cache(tenant_id: str | None = None) -> None:
+    """知识点标签增删时按租户精准失效标签树缓存（平台模板变更时清理全部）。"""
+    cache = get_cache()
+    if tenant_id and tenant_id.strip():
+        clean_tid = tenant_id.strip().lower()
+        cache.delete_prefix(f"tags:{clean_tid}:")
+        cache.delete_prefix("tags:ADMIN:")
+    else:
+        cache.delete_prefix("tags:")

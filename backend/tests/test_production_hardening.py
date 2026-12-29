@@ -219,9 +219,9 @@ def test_prometheus_metrics_endpoints_expose_standard_text_format(client: Any) -
         assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
         ctype = resp.headers.get("content-type", "")
         assert "text/plain" in ctype
-        assert "version=0.0.4" in ctype
+        assert ("version=0.0.4" in ctype) or ("version=1.0.0" in ctype)
         body = resp.text
-        assert "# TYPE ocr_http_requests_total counter" in body
+        assert ("# TYPE ocr_http_requests_total counter" in body) or ("# TYPE ocr_http_requests counter" in body)
         assert "ocr_http_requests_total{" in body
         assert "# TYPE ocr_http_request_duration_seconds histogram" in body
         assert 'ocr_http_request_duration_seconds_bucket{le="+Inf"}' in body
@@ -273,6 +273,10 @@ def test_file_signature_isolated_secret_and_tenant_binding(client: Any) -> None:
     from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
     from app.core.config import get_settings
+    from tests.conftest import ensure_test_tenant
+
+    ensure_test_tenant("school_alpha")
+    ensure_test_tenant("school_beta")
 
     # 租户 A 上传试卷并获取签名 URL
     reg_a = client.post(

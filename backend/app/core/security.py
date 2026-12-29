@@ -200,11 +200,14 @@ def get_current_user(
     if not user_id_str or not str(user_id_str).isdigit():
         raise BusinessException("登录凭证缺少用户信息", code=ERR_UNAUTHORIZED, http_status=401)
 
-    user = db.get(User, int(user_id_str))
+    from app.core.tenant import assert_tenant_active, get_user_tenant_id, pg_auth_lookup_context, set_pg_tenant_context
+
+    with pg_auth_lookup_context(db):
+        user = db.get(User, int(user_id_str))
     if user is None:
         raise BusinessException("当前用户不存在或已被移除", code=ERR_UNAUTHORIZED, http_status=401)
-
-    from app.core.tenant import assert_tenant_active, get_user_tenant_id, set_pg_tenant_context
+    if not getattr(user, "is_active", True):
+        raise BusinessException("该账号已被管理员禁用，请联系管理员处理", code=ERR_FORBIDDEN, http_status=403)
 
     tid = get_user_tenant_id(user)
     is_admin = user.role == "admin"

@@ -5,6 +5,7 @@ from datetime import datetime
 from sqlalchemy import DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.core.time_utils import utcnow_naive
 from app.infra.database import Base
 
 
@@ -21,7 +22,7 @@ class ReviewLog(Base):
     )
     result: Mapped[str] = mapped_column(String(16), nullable=False)  # pass | fail
     review_stage: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    reviewed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_naive)
 
     user = relationship("User", back_populates="review_logs")
     question = relationship("WrongQuestion", back_populates="review_logs")

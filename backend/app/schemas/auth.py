@@ -67,3 +67,28 @@ class RefreshRequest(BaseModel):
     """可选的刷新请求体（浏览器默认自动携带 HttpOnly Cookie，非浏览器客户端可传 body）。"""
 
     refresh_token: Optional[str] = Field(default=None, max_length=2048)
+
+
+class PasswordResetRequest(BaseModel):
+    """发起密码找回入参。"""
+
+    username: str = Field(..., min_length=1, max_length=64, description="待找回密码的用户名")
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    """提交重置令牌并设置新密码入参。"""
+
+    token: str = Field(..., min_length=16, max_length=256, description="一次性重置令牌")
+    new_password: str = Field(..., min_length=6, max_length=64, description="新登录密码")
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password_bytes(cls, v: str) -> str:
+        return _check_bcrypt_utf8_len(v)
+
+
+class OidcCallbackRequest(BaseModel):
+    """OIDC/SSO 授权码回调换票入参。"""
+
+    code: str = Field(..., min_length=1, max_length=2048, description="IdP 返回的授权码")
+    state: str = Field(..., min_length=8, max_length=256, description="一次性防 CSRF state")

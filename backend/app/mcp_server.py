@@ -18,7 +18,7 @@ from typing import Any
 
 import jieba
 from mcp.server.mcpserver import MCPServer
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 # MCP stdio 模式下 stdout 专用于 JSON-RPC 帧传输，静默 jieba 提示并将日志统一输出至 stderr
@@ -27,7 +27,7 @@ logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.security import sign_file_url  # noqa: E402
-from app.core.tenant import get_user_tenant_id  # noqa: E402
+from app.core.tenant import get_user_tenant_id, pg_auth_lookup_context, set_pg_tenant_context  # noqa: E402
 from app.infra.database import SessionLocal  # noqa: E402
 from app.models.question import WrongQuestion  # noqa: E402
 from app.models.tag import KnowledgeTag  # noqa: E402
@@ -52,13 +52,15 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 
 def resolve_local_mcp_user(db: Session, username: str | None = None) -> User:
-    """解析本地 stdio MCP Server 绑定的只读目标用户（优先环境变量 MCP_DEFAULT_USERNAME）。"""
+    """解析本地 stdio MCP Server 绑定的只读目标用户，并在 PG RLS 下立即切换至该用户租户作用域。"""
     target_name = (username or os.environ.get("MCP_DEFAULT_USERNAME") or "student1").strip()
-    user = db.scalar(select(User).where(User.username == target_name))
-    if user is None:
-        user = db.scalar(select(User).order_by(User.id.asc()))
+    with pg_auth_lookup_context(db):
+        user = db.scalar(select(User).where(User.username == target_name))
+        if user is None:
+            user = db.scalar(select(User).order_by(User.id.asc()))
     if user is None:
         raise ValueError(f"未找到可用用户（target={target_name}），请先初始化数据库或注册账号")
+    set_pg_tenant_context(db, get_user_tenant_id(user), is_admin=(user.role == "admin"))
     return user
 
 
@@ -119,7 +121,10 @@ def execute_mcp_recall_due_reviews(
     """MCP 工具 2：按艾宾浩斯遗忘曲线召回今日到期错题（若无到期则补充即将到期高频错题）。"""
     safe_limit = max(1, min(int(limit), 20))
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    stmt = select(WrongQuestion).where(WrongQuestion.user_id == user.id)
+    stmt = select(WrongQuestion).where(
+        WrongQuestion.user_id == user.id,
+        WrongQuestion.deleted_at.is_(None),
+    )
     subj = subject.strip()
     if subj:
         stmt = stmt.where(WrongQuestion.subject.in_(get_subject_aliases(subj)))
@@ -186,9 +191,11 @@ def execute_mcp_diagnose_question(
     if not clean_stem:
         raise ValueError("题干 stem_text 不能为空")
 
-    tags = list(
-        db.scalars(select(KnowledgeTag).where(KnowledgeTag.subject.in_(get_subject_aliases(clean_subj)))).all()
-    )
+    tag_stmt = select(KnowledgeTag).where(KnowledgeTag.subject.in_(get_subject_aliases(clean_subj)))
+    if user.role != "admin":
+        user_tid = get_user_tenant_id(user)
+        tag_stmt = tag_stmt.where(or_(KnowledgeTag.tenant_id.is_(None), KnowledgeTag.tenant_id == user_tid))
+    tags = list(db.scalars(tag_stmt).all())
     tag_dicts = [{"id": t.id, "name": t.name} for t in tags]
 
     diag = suggest_question_diagnosis(
@@ -223,7 +230,7 @@ def execute_mcp_find_similar(
 ) -> dict[str, Any]:
     """MCP 工具 4：基于 TF-IDF 余弦相似度在本人同科目错题库召回 Top-K 举一反三同类题。"""
     q = db.get(WrongQuestion, int(question_id))
-    if q is None or (user.role != "admin" and q.user_id != user.id):
+    if q is None or q.deleted_at is not None or (user.role != "admin" and q.user_id != user.id):
         raise ValueError(f"错题不存在或无权访问（question_id={question_id}）")
     safe_k = max(1, min(int(top_k), 10))
     items = find_similar_questions(

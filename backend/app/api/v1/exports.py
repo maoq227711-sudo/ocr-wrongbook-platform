@@ -4,10 +4,10 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
-from app.core.response import BusinessException, ERR_FORBIDDEN, ERR_NOT_FOUND, ok
-from app.core.security import get_current_user, sign_file_url
+from app.core.response import BusinessException, ERR_NOT_FOUND, ok
+from app.core.security import assert_question_read_access, get_current_user, sign_file_url
 from app.core.tenant import get_user_tenant_id
 from app.infra.database import get_db
 from app.models.question import WrongQuestion
@@ -26,7 +26,13 @@ def export_paper(
 ) -> dict:
     """按前端组卷篮拖拽顺序组装错题，导出 A4 排版 PDF 或 Word 文档并返回下载链接。"""
     unique_ids = list(dict.fromkeys(payload.question_ids))
-    rows = list(db.scalars(select(WrongQuestion).where(WrongQuestion.id.in_(unique_ids))).all())
+    rows = list(
+        db.scalars(
+            select(WrongQuestion)
+            .options(selectinload(WrongQuestion.user))
+            .where(WrongQuestion.id.in_(unique_ids), WrongQuestion.deleted_at.is_(None))
+        ).all()
+    )
     row_map = {q.id: q for q in rows}
 
     ordered_questions: list[WrongQuestion] = []
@@ -34,9 +40,8 @@ def export_paper(
         q = row_map.get(qid)
         if q is None:
             raise BusinessException(f"组卷中包含不存在的错题 ID: {qid}", code=ERR_NOT_FOUND, http_status=404)
-        # 学生只能导出自己的错题；教师/管理员可导出全班高频错题讲评卷
-        if current_user.role == "student" and q.user_id != current_user.id:
-            raise BusinessException("无权导出其他用户的错题", code=ERR_FORBIDDEN, http_status=403)
+        # 统一执行跨租户与角色读权限守卫：管理员全局放行、学生仅本人、教师严格限定同租户
+        assert_question_read_access(q, current_user)
         ordered_questions.append(q)
 
     # 教师导出全班高频讲评卷时，自动屏蔽学生个人隐私笔记

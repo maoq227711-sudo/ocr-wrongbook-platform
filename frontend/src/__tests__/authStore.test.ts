@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { useAuthStore } from "../stores/authStore";
 import { useBasketStore } from "../stores/basketStore";
-import { AUTH_TOKEN_KEY, AUTH_USER_KEY } from "../api/client";
+import { AUTH_TOKEN_KEY, AUTH_USER_KEY, getAccessToken } from "../api/client";
 import type { UserInfo } from "../types";
 
 const USER_A: UserInfo = {
@@ -42,6 +42,9 @@ describe("useAuthStore", () => {
 
     useAuthStore.getState().setAuth("tok_b", USER_B);
 
+    // P2 安全基线：Access Token 必须纯内存保存，localStorage 零落盘
+    expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+    expect(getAccessToken()).toBe("tok_b");
     expect(useAuthStore.getState().token).toBe("tok_b");
     expect(useAuthStore.getState().user?.id).toBe(202);
     expect(useBasketStore.getState().items).toHaveLength(0);
@@ -56,6 +59,8 @@ describe("useAuthStore", () => {
 
     expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
     expect(localStorage.getItem(AUTH_USER_KEY)).toBeNull();
+    expect(sessionStorage.getItem(AUTH_USER_KEY)).toBeNull();
+    expect(getAccessToken()).toBeNull();
     expect(sessionStorage.getItem("ocr_wrongbook_agent_session_101")).toBeNull();
     expect(useAuthStore.getState().token).toBeNull();
     expect(useAuthStore.getState().user).toBeNull();

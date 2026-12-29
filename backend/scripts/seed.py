@@ -13,6 +13,8 @@ if str(BACKEND_ROOT) not in sys.path:
 from sqlalchemy import select  # noqa: E402
 
 from app.core.security import hash_password  # noqa: E402
+from app.core.tenant import pg_worker_bypass_context  # noqa: E402
+from app.core.time_utils import utcnow_naive  # noqa: E402
 from app.infra.database import SessionLocal  # noqa: E402
 from app.models import Base, KnowledgeTag, ReviewLog, User, WrongQuestion  # noqa: E402
 from app.infra.database import engine  # noqa: E402
@@ -29,7 +31,7 @@ def seed_all() -> None:
     """幂等写入演示账号、学科树形标签、示例错题与近 14 天复习记录。"""
     Base.metadata.create_all(bind=engine)
 
-    with SessionLocal() as db:
+    with SessionLocal() as db, pg_worker_bypass_context(db):
         # 1. 演示账号（学生 / 教师 / 管理员）
         demo_users = [
             ("student1", "123456", "林晓明（演示学生）", "student"),
@@ -106,7 +108,7 @@ def seed_all() -> None:
         student = user_map["student1"]
         existing_count = len(db.scalars(select(WrongQuestion).where(WrongQuestion.user_id == student.id)).all())
         if existing_count == 0:
-            now = datetime.utcnow()
+            now = utcnow_naive()
             sample_questions = [
                 {
                     "subject": "高等数学",

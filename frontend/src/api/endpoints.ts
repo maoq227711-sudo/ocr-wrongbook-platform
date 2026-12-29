@@ -1,13 +1,16 @@
 /** 全量 22 个后端 RESTful API 强类型封装 */
 
-import { AUTH_TOKEN_KEY, http, refreshAccessTokenOnce, unwrap } from "./client";
+import { bumpAuthSessionEpoch, getAccessToken, http, refreshAccessTokenOnce, setAccessToken, unwrap } from "./client";
 import type {
+  AdminTenantItem,
+  AdminUserItem,
   AgentChatResponse,
   AgentMemorySnapshot,
   AgentToolSpec,
   AiChatMessage,
   AiSuggestResult,
   AnalyticsOverview,
+  AuditLogItem,
   AutoSegmentResult,
   ClassTopErrorItem,
   CropBox,
@@ -49,6 +52,18 @@ export const authApi = {
     invite_code?: string;
   }) => unwrap<UserInfo>(http.post("/auth/register", payload)),
   me: () => unwrap<UserInfo>(http.get("/auth/me")),
+  requestPasswordReset: (username: string) =>
+    unwrap<{ accepted: boolean; expires_in_seconds: number; dev_reset_token?: string }>(
+      http.post("/auth/password-reset/request", { username })
+    ),
+  confirmPasswordReset: (token: string, new_password: string) =>
+    unwrap<{ reset: boolean }>(http.post("/auth/password-reset/confirm", { token, new_password })),
+  oidcConfig: () => unwrap<{ enabled: boolean; provider_name: string }>(http.get("/auth/oidc/config")),
+  oidcAuthorize: () => unwrap<{ authorize_url: string; state: string }>(http.get("/auth/oidc/authorize")),
+  oidcCallback: (code: string, state: string) =>
+    unwrap<{ access_token: string; token_type: string; expires_in?: number; user: UserInfo }>(
+      http.post("/auth/oidc/callback", { code, state })
+    ),
 };
 
 export const tagApi = {
@@ -56,9 +71,54 @@ export const tagApi = {
     unwrap<TagTreeNode[]>(http.get("/tags", { params: { subject: subject || undefined } })),
   listFlat: (subject?: string) =>
     unwrap<TagItem[]>(http.get("/tags", { params: { subject: subject || undefined, flat: true } })),
-  create: (payload: { subject: string; name: string; parent_id?: number | null }) =>
+  create: (payload: { subject: string; name: string; parent_id?: number | null; is_global_template?: boolean }) =>
     unwrap<TagItem>(http.post("/tags", payload)),
   remove: (tagId: number) => unwrap<{ deleted_id: number }>(http.delete(`/tags/${tagId}`)),
+};
+
+export const adminApi = {
+  listTenants: (params?: { keyword?: string; is_active?: boolean }) =>
+    unwrap<{ items: AdminTenantItem[]; total: number }>(http.get("/admin/tenants", { params })),
+  createTenant: (payload: {
+    id: string;
+    name: string;
+    max_papers_per_user?: number;
+    daily_ocr_quota?: number;
+    max_active_ocr_tasks?: number;
+    teacher_invite_code?: string;
+    allow_public_register?: boolean;
+    is_active?: boolean;
+  }) => unwrap<AdminTenantItem>(http.post("/admin/tenants", payload)),
+  updateTenant: (
+    tenantId: string,
+    payload: Partial<{
+      name: string;
+      max_papers_per_user: number;
+      daily_ocr_quota: number;
+      max_active_ocr_tasks: number;
+      teacher_invite_code: string;
+      allow_public_register: boolean;
+      is_active: boolean;
+    }>
+  ) => unwrap<AdminTenantItem>(http.patch(`/admin/tenants/${encodeURIComponent(tenantId)}`, payload)),
+  listUsers: (params?: { tenant_id?: string; role?: string; keyword?: string; page?: number; page_size?: number }) =>
+    unwrap<{ items: AdminUserItem[]; total: number; page: number; page_size: number }>(
+      http.get("/admin/users", { params })
+    ),
+  updateUser: (
+    userId: number,
+    payload: Partial<{
+      display_name: string;
+      role: "student" | "teacher" | "admin";
+      tenant_id: string;
+      is_active: boolean;
+      new_password: string;
+    }>
+  ) => unwrap<AdminUserItem>(http.patch(`/admin/users/${userId}`, payload)),
+  listAuditLogs: (params?: { tenant_id?: string; action?: string; page?: number; page_size?: number }) =>
+    unwrap<{ items: AuditLogItem[]; total: number; page: number; page_size: number }>(
+      http.get("/admin/audit-logs", { params })
+    ),
 };
 
 export const paperApi = {
@@ -188,7 +248,15 @@ export const questionApi = {
       })
     );
   },
-  remove: (questionId: number) => unwrap<{ deleted_id: number }>(http.delete(`/questions/${questionId}`)),
+  remove: (questionId: number, permanent = false) =>
+    unwrap<{ deleted_id: number; soft_deleted?: boolean }>(
+      http.delete(`/questions/${questionId}`, { params: { permanent } })
+    ),
+  trash: (params?: { page?: number; page_size?: number }) =>
+    unwrap<{ items: Array<WrongQuestion & { deleted_at?: string | null }>; total: number; page: number; page_size: number }>(
+      http.get("/questions/trash", { params })
+    ),
+  restore: (questionId: number) => unwrap<WrongQuestion>(http.post(`/questions/${questionId}/restore`)),
 };
 
 export const reviewApi = {
@@ -288,11 +356,17 @@ export async function streamAiChat(
       signal,
     });
 
-  let res = await doFetch(localStorage.getItem(AUTH_TOKEN_KEY));
+  let res = await doFetch(getAccessToken());
   if (res.status === 401) {
     const freshToken = await refreshAccessTokenOnce();
     if (freshToken) {
       res = await doFetch(freshToken);
+    } else {
+      bumpAuthSessionEpoch();
+      setAccessToken(null);
+      if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
+        window.location.href = "/login";
+      }
     }
   }
 

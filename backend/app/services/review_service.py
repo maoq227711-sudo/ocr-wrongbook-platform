@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 
+from app.core.time_utils import utcnow_naive
 from app.models.question import WrongQuestion
 from app.models.review import ReviewLog
 
@@ -16,7 +17,7 @@ def apply_review_result(
     now: datetime | None = None,
 ) -> ReviewLog:
     """根据本次复习结果（pass/fail）更新错题掌握度、阶段及下次复习时间，并生成打卡日志。"""
-    current_time = now or datetime.utcnow()
+    current_time = now or utcnow_naive()
 
     if result == "pass":
         new_stage = min(question.review_stage + 1, len(EBBINGHAUS_STAGES_DAYS) - 1)

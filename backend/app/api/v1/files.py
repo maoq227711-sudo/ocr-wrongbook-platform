@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.response import BusinessException, ERR_FORBIDDEN, ERR_NOT_FOUND, ERR_UNAUTHORIZED
 from app.core.security import bearer_scheme, decode_access_token, verify_file_signature
-from app.core.tenant import assert_tenant_active, get_user_tenant_id
+from app.core.tenant import assert_tenant_active, get_user_tenant_id, pg_auth_lookup_context
 from app.infra.database import get_db
 from app.infra.storage import get_storage, sanitize_category, sanitize_filename
 from app.models.user import User
@@ -47,9 +47,12 @@ def serve_file(
         sub = payload.get("sub")
         if not sub or not str(sub).isdigit():
             raise BusinessException("登录凭证缺少用户信息", code=ERR_UNAUTHORIZED, http_status=401)
-        viewer = db.get(User, int(sub))
+        with pg_auth_lookup_context(db):
+            viewer = db.get(User, int(sub))
         if viewer is None:
             raise BusinessException("当前用户不存在或已被移除", code=ERR_UNAUTHORIZED, http_status=401)
+        if not getattr(viewer, "is_active", True):
+            raise BusinessException("该账号已被管理员禁用，无权访问受保护文件", code=ERR_FORBIDDEN, http_status=403)
         if viewer.role != "admin":
             if not tid:
                 raise BusinessException("文件访问链接缺少租户绑定标识", code=ERR_FORBIDDEN, http_status=403)

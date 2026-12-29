@@ -3,7 +3,7 @@
 from fastapi.testclient import TestClient
 
 from app.services.vector_index import local_vector_index
-from tests.conftest import register_and_login
+from tests.conftest import create_admin_headers, ensure_test_tenant, register_and_login
 
 
 def test_local_vector_index_rag_search_speed_and_relevance() -> None:
@@ -67,7 +67,10 @@ def test_semantic_search_endpoint_and_rag_references_in_ai_suggest(client: TestC
 
 
 def test_multi_tenant_isolation_for_teacher_analytics_and_metrics(client: TestClient) -> None:
-    """验证不同租户的教师班级高频错题严格隔离，互不可见，且监控台返回租户配额与全链路追踪。"""
+    """验证不同租户的教师班级高频错题严格隔离，互不可见，且监控台与配额接口按角色严格隔离。"""
+    ensure_test_tenant("school_alpha", teacher_invite_code="ALPHA-INV-2026")
+    ensure_test_tenant("school_beta", teacher_invite_code="BETA-INV-2026")
+
     # 注册租户 A 学生 + 教师
     client.post(
         "/api/v1/auth/register",
@@ -108,7 +111,7 @@ def test_multi_tenant_isolation_for_teacher_analytics_and_metrics(client: TestCl
             "password": "password123",
             "display_name": "租户B教师",
             "role": "teacher",
-            "invite_code": "TEACHER-2026",
+            "invite_code": "BETA-INV-2026",
             "tenant_id": "school_beta",
         },
     )
@@ -122,11 +125,16 @@ def test_multi_tenant_isolation_for_teacher_analytics_and_metrics(client: TestCl
     stems_b = [item["stem_text"] for item in top_b.json()["data"]["items"]]
     assert not any("ALPHA_UNIQUE_MARKER" in s for s in stems_b)
 
-    # 校验监控台返回多租户配额、向量索引状态与全链路追踪表
-    m_resp = client.get("/api/v1/metrics/system", headers=stu_a_headers)
+    # 校验学生访问 /metrics/quota 获取本人租户配额，且 /metrics/system 仅管理员可见
+    q_resp = client.get("/api/v1/metrics/quota", headers=stu_a_headers)
+    assert q_resp.status_code == 200
+    assert q_resp.json()["data"]["tenant_id"] == "school_alpha"
+    assert client.get("/api/v1/metrics/system", headers=stu_a_headers).status_code == 403
+
+    admin_headers = create_admin_headers(client, "metrics_iso_admin")
+    m_resp = client.get("/api/v1/metrics/system", headers=admin_headers)
     assert m_resp.status_code == 200
     m_data = m_resp.json()["data"]
-    assert m_data["tenant"]["tenant_id"] == "school_alpha"
     assert m_data["vector_index"]["indexed_kb_docs"] >= 39
     assert isinstance(m_data["http"]["recent_traces"], list)
     assert len(m_data["http"]["recent_traces"]) >= 1

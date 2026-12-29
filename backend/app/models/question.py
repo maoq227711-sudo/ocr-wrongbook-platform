@@ -49,6 +49,7 @@ class WrongQuestion(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow_naive, onupdate=utcnow_naive
     )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
 
     user = relationship("User", back_populates="wrong_questions")
     tags = relationship("KnowledgeTag", secondary=question_tags, lazy="selectin")

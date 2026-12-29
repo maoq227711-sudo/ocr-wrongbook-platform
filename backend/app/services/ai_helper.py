@@ -4,12 +4,12 @@ import base64
 import json
 import logging
 import re
-from urllib.parse import urlparse
 
 import httpx
 import jieba
 
 from app.core.config import get_settings
+from app.core.ssrf import build_safe_async_httpx_client, build_safe_httpx_client, validate_outbound_url
 from app.services.knowledge_rules import (
     KnowledgeMethodRule,
     OFFLINE_KNOWLEDGE_RULES,
@@ -23,15 +23,8 @@ jieba.setLogLevel(20)
 
 
 def _validate_api_base(api_base: str) -> str:
-    """基础 SSRF 防护：仅允许 https:// 公网接口或本机 Ollama/vLLM 调试地址。"""
-    clean = api_base.strip().rstrip("/")
-    parsed = urlparse(clean)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme == "https" and host and not host.startswith(("169.254.", "10.", "192.168.", "172.16.")):
-        return clean
-    if parsed.scheme == "http" and host in {"127.0.0.1", "localhost"}:
-        return clean
-    raise ValueError("API 接口地址仅支持安全的 https:// 服务或本机 localhost 服务")
+    """统一出站 SSRF 防护校验：委托核心 ssrf 模块拒绝私网 IPv4/IPv6、DNS 重绑定与生产 localhost。"""
+    return validate_outbound_url(api_base, allow_localhost_in_dev=True)
 
 
 def _extract_json_block(text: str) -> dict:
@@ -262,7 +255,7 @@ def _call_openai_compatible_llm(
             "messages": [{"role": "user", "content": user_content}],
             "temperature": 0.2,
         }
-        with httpx.Client(timeout=45.0) as client:
+        with build_safe_httpx_client(timeout=45.0) as client:
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
@@ -430,7 +423,7 @@ def stream_ai_followup_chat(
 
             def _stream_req(msg_list: list[dict]):
                 payload = {"model": model, "messages": msg_list, "temperature": 0.3, "stream": True}
-                with httpx.Client(timeout=60.0) as client:
+                with build_safe_httpx_client(timeout=60.0) as client:
                     with client.stream("POST", url, headers=headers, json=payload) as resp:
                         resp.raise_for_status()
                         for line in resp.iter_lines():
@@ -563,7 +556,7 @@ async def astream_ai_followup_chat(
 
             async def _astream_req(msg_list: list[dict]):
                 payload = {"model": model, "messages": msg_list, "temperature": 0.3, "stream": True}
-                async with httpx.AsyncClient(timeout=60.0) as client:
+                async with build_safe_async_httpx_client(timeout=60.0) as client:
                     async with client.stream("POST", url, headers=headers, json=payload) as resp:
                         resp.raise_for_status()
                         async for line in resp.aiter_lines():

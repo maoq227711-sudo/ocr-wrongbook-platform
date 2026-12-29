@@ -18,7 +18,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.api.v1.metrics import assert_prometheus_scrape_allowed
 from app.api.v1.router import api_router
 from app.core.config import PROJECT_ROOT, get_settings
-from app.core.observability import PROMETHEUS_CONTENT_TYPE, ObservabilityMiddleware, metrics_collector
+from app.core.logging_config import configure_structured_logging
+from app.core.observability import (
+    PROMETHEUS_CONTENT_TYPE,
+    ObservabilityMiddleware,
+    mark_current_worker_dead,
+    metrics_collector,
+)
 from app.core.rate_limit import rate_limiter
 from app.core.response import (
     BusinessException,
@@ -88,10 +94,12 @@ async def _app_lifespan(_app: FastAPI):
             queue.shutdown()
     except Exception as exc:
         logger.warning("应用退出关闭本地任务线程池时发生异常: %s", exc)
+    mark_current_worker_dead()
 
 
 def create_app() -> FastAPI:
     """构造并配置 FastAPI 应用实例。"""
+    configure_structured_logging()
     settings = get_settings()
     settings.validate_production_security()
 

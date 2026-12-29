@@ -1,29 +1,128 @@
-"""全链路可观测性模块：请求 ID 注入、接口耗时追踪、P50/P95/P99 延迟与系统资源实时统计。"""
+"""全链路可观测性模块：请求 ID 上下文注入、官方 prometheus_client 多进程指标聚合与 JSON 实时观测快照。"""
+
+from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from pathlib import Path
 from typing import Any
 
 import psutil
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    generate_latest,
+    multiprocess,
+)
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from app.core.logging_config import reset_request_id, set_request_id
 
 _PROCESS = psutil.Process()
 
 # Prometheus 标准 HTTP 请求延迟分桶（秒）
 _DURATION_BUCKETS: tuple[float, ...] = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
-PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+PROMETHEUS_CONTENT_TYPE = CONTENT_TYPE_LATEST
+
+# 专用单进程默认 Registry，避免与默认全局 Python GC 指标混杂并保持完整自定义指标集
+_LOCAL_PROM_REGISTRY = CollectorRegistry()
+
+_PROM_HTTP_REQUESTS = Counter(
+    "ocr_http_requests_total",
+    "Total number of HTTP API requests by method, route and status.",
+    ["method", "route", "status"],
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_HTTP_ERRORS = Counter(
+    "ocr_http_errors_total",
+    "Total number of HTTP 5xx server error responses.",
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_HTTP_IN_FLIGHT = Gauge(
+    "ocr_http_in_flight_requests",
+    "Number of active in-flight HTTP API requests.",
+    multiprocess_mode="livesum",
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_HTTP_DURATION = Histogram(
+    "ocr_http_request_duration_seconds",
+    "HTTP API request duration histogram in seconds.",
+    buckets=_DURATION_BUCKETS,
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_OCR_FP_HITS = Counter(
+    "ocr_fingerprint_cache_hits_total",
+    "Total OCR SHA256 fingerprint cache hits.",
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_OCR_FP_MISSES = Counter(
+    "ocr_fingerprint_cache_misses_total",
+    "Total OCR SHA256 fingerprint cache misses.",
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_UPTIME = Gauge(
+    "ocr_process_uptime_seconds",
+    "Process uptime in seconds.",
+    multiprocess_mode="livemax",
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_RSS_BYTES = Gauge(
+    "ocr_process_resident_memory_bytes",
+    "Process resident memory size in bytes.",
+    multiprocess_mode="livesum",
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_CPU_PCT = Gauge(
+    "ocr_process_cpu_percent",
+    "Current process CPU usage percentage.",
+    multiprocess_mode="livesum",
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_CACHE_HITS = Gauge(
+    "ocr_cache_hits_total",
+    "Total Cache-Aside hits.",
+    multiprocess_mode="livesum",
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_CACHE_MISSES = Gauge(
+    "ocr_cache_misses_total",
+    "Total Cache-Aside misses.",
+    multiprocess_mode="livesum",
+    registry=_LOCAL_PROM_REGISTRY,
+)
+_PROM_RATE_LIMIT_BLOCKED = Gauge(
+    "ocr_rate_limit_blocked_total",
+    "Total requests rejected by sliding window rate limiter.",
+    multiprocess_mode="livesum",
+    registry=_LOCAL_PROM_REGISTRY,
+)
 
 
-def _escape_prom_label(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+def is_prometheus_multiprocess_enabled() -> bool:
+    """检查当前进程是否启用了 PROMETHEUS_MULTIPROC_DIR 多进程指标共享目录。"""
+    mp_dir = (os.environ.get("PROMETHEUS_MULTIPROC_DIR") or "").strip()
+    return bool(mp_dir and Path(mp_dir).is_dir())
+
+
+def mark_current_worker_dead() -> None:
+    """Worker 退出时清理多进程 live gauge 临时文件，防止残留脏计数。"""
+    if is_prometheus_multiprocess_enabled():
+        try:
+            multiprocess.mark_process_dead(os.getpid())
+        except Exception:
+            pass
 
 
 class MetricsCollector:
-    """轻量级可观测指标采集器：支持最近 1000 次请求分位数 JSON 快照与标准 Prometheus 0.0.4 文本暴露。"""
+    """全链路可观测指标采集器：同时维护最近窗口 JSON 快照与官方 prometheus_client 多进程/单进程指标。"""
 
     def __init__(self, max_samples: int = 1000) -> None:
         self._lock = threading.Lock()
@@ -38,15 +137,11 @@ class MetricsCollector:
         self._recent_traces: deque[dict[str, Any]] = deque(maxlen=40)
         self._ocr_cache_hits = 0
         self._ocr_cache_misses = 0
-        # Prometheus 维度计数器与延迟直方图累加器
-        self._labeled_requests: dict[tuple[str, str, str], int] = defaultdict(int)
-        self._duration_bucket_counts: dict[float, int] = {b: 0 for b in _DURATION_BUCKETS}
-        self._duration_sum_sec: float = 0.0
-        self._duration_count: int = 0
 
     def on_request_start(self) -> None:
         with self._lock:
             self._in_flight += 1
+        _PROM_HTTP_IN_FLIGHT.inc()
 
     def on_request_end(
         self,
@@ -58,6 +153,16 @@ class MetricsCollector:
         route_template: str | None = None,
     ) -> None:
         now = time.time()
+        # 优先使用 FastAPI 匹配路由模板，未命中路由（404 探测）统一归并至 /__unmatched__ 防止高基数 OOM
+        if route_template:
+            norm_path = route_template
+        elif status_code == 404:
+            norm_path = "/__unmatched__"
+        else:
+            norm_path = "/".join(":id" if seg.isdigit() else seg for seg in path.split("/"))
+
+        dur_sec = max(0.0, latency_ms / 1000.0)
+        method_up = method.upper()
         with self._lock:
             self._in_flight = max(0, self._in_flight - 1)
             self._total_requests += 1
@@ -65,26 +170,12 @@ class MetricsCollector:
                 self._error_requests += 1
             self._latencies_ms.append(latency_ms)
             self._recent_timestamps.append(now)
-            # 优先使用 FastAPI 匹配路由模板，未命中路由（404 探测）统一归并至 /__unmatched__ 防止高基数 OOM
-            if route_template:
-                norm_path = route_template
-            elif status_code == 404:
-                norm_path = "/__unmatched__"
-            else:
-                norm_path = "/".join(":id" if seg.isdigit() else seg for seg in path.split("/"))
             self._route_counts[norm_path] += 1
             self._route_latencies[norm_path].append(latency_ms)
-            self._labeled_requests[(method.upper(), norm_path, str(status_code))] += 1
-            dur_sec = max(0.0, latency_ms / 1000.0)
-            self._duration_sum_sec += dur_sec
-            self._duration_count += 1
-            for bound in _DURATION_BUCKETS:
-                if dur_sec <= bound:
-                    self._duration_bucket_counts[bound] += 1
             self._recent_traces.appendleft(
                 {
                     "trace_id": trace_id,
-                    "method": method,
+                    "method": method_up,
                     "path": path,
                     "status_code": status_code,
                     "latency_ms": latency_ms,
@@ -92,13 +183,21 @@ class MetricsCollector:
                 }
             )
 
+        _PROM_HTTP_IN_FLIGHT.dec()
+        _PROM_HTTP_REQUESTS.labels(method=method_up, route=norm_path, status=str(status_code)).inc()
+        _PROM_HTTP_DURATION.observe(dur_sec)
+        if status_code >= 500:
+            _PROM_HTTP_ERRORS.inc()
+
     def record_ocr_fingerprint_hit(self) -> None:
         with self._lock:
             self._ocr_cache_hits += 1
+        _PROM_OCR_FP_HITS.inc()
 
     def record_ocr_fingerprint_miss(self) -> None:
         with self._lock:
             self._ocr_cache_misses += 1
+        _PROM_OCR_FP_MISSES.inc()
 
     @staticmethod
     def _percentile(values: list[float], p: float) -> float:
@@ -135,6 +234,7 @@ class MetricsCollector:
 
             return {
                 "uptime_seconds": int(now - self._started_at),
+                "multiprocess_prometheus": is_prometheus_multiprocess_enabled(),
                 "total_requests": self._total_requests,
                 "error_requests": self._error_requests,
                 "in_flight_requests": self._in_flight,
@@ -160,93 +260,45 @@ class MetricsCollector:
                 "recent_traces": list(self._recent_traces)[:20],
             }
 
+    def _refresh_runtime_gauges(
+        self,
+        cache_stats: dict[str, Any] | None = None,
+        rate_limit_blocked: int = 0,
+    ) -> None:
+        now = time.time()
+        _PROM_UPTIME.set(max(0, int(now - self._started_at)))
+        _PROM_RSS_BYTES.set(int(_PROCESS.memory_info().rss))
+        _PROM_CPU_PCT.set(round(float(_PROCESS.cpu_percent(interval=None)), 2))
+        _PROM_CACHE_HITS.set(int((cache_stats or {}).get("hits", 0)))
+        _PROM_CACHE_MISSES.set(int((cache_stats or {}).get("misses", 0)))
+        _PROM_RATE_LIMIT_BLOCKED.set(int(rate_limit_blocked))
+
+    def render_prometheus_multiprocess(self, multiproc_dir: str | None = None) -> str:
+        """从 PROMETHEUS_MULTIPROC_DIR 聚合多 Worker 进程共享指标并输出标准 Prometheus 0.0.4 文本。"""
+        target_dir = (multiproc_dir or os.environ.get("PROMETHEUS_MULTIPROC_DIR") or "").strip()
+        if not target_dir or not Path(target_dir).is_dir():
+            raise ValueError("未配置有效的 PROMETHEUS_MULTIPROC_DIR 目录")
+        registry = CollectorRegistry(support_collectors_without_names=True)
+        multiprocess.MultiProcessCollector(registry, path=target_dir)
+        return generate_latest(registry).decode("utf-8")
+
     def render_prometheus(
         self,
         cache_stats: dict[str, Any] | None = None,
         rate_limit_blocked: int = 0,
     ) -> str:
-        """生成符合 Prometheus Text Exposition Format 0.0.4 的标准监控文本。"""
-        now = time.time()
-        with self._lock:
-            uptime = max(0, int(now - self._started_at))
-            in_flight = self._in_flight
-            error_total = self._error_requests
-            ocr_hits = self._ocr_cache_hits
-            ocr_misses = self._ocr_cache_misses
-            labeled_items = sorted(self._labeled_requests.items())
-            bucket_counts = dict(self._duration_bucket_counts)
-            dur_sum = self._duration_sum_sec
-            dur_count = self._duration_count
-
-        rss_bytes = int(_PROCESS.memory_info().rss)
-        cpu_pct = round(float(_PROCESS.cpu_percent(interval=None)), 2)
-        cache_hits = int((cache_stats or {}).get("hits", 0))
-        cache_misses = int((cache_stats or {}).get("misses", 0))
-
-        lines: list[str] = [
-            "# HELP ocr_process_uptime_seconds Process uptime in seconds.",
-            "# TYPE ocr_process_uptime_seconds gauge",
-            f"ocr_process_uptime_seconds {uptime}",
-            "# HELP ocr_process_resident_memory_bytes Process resident memory size in bytes.",
-            "# TYPE ocr_process_resident_memory_bytes gauge",
-            f"ocr_process_resident_memory_bytes {rss_bytes}",
-            "# HELP ocr_process_cpu_percent Current process CPU usage percentage.",
-            "# TYPE ocr_process_cpu_percent gauge",
-            f"ocr_process_cpu_percent {cpu_pct}",
-            "# HELP ocr_http_in_flight_requests Number of active in-flight HTTP API requests.",
-            "# TYPE ocr_http_in_flight_requests gauge",
-            f"ocr_http_in_flight_requests {in_flight}",
-            "# HELP ocr_http_errors_total Total number of HTTP 5xx server error responses.",
-            "# TYPE ocr_http_errors_total counter",
-            f"ocr_http_errors_total {error_total}",
-            "# HELP ocr_http_requests_total Total number of HTTP API requests by method, route and status.",
-            "# TYPE ocr_http_requests_total counter",
-        ]
-        for (method, route, status), count in labeled_items:
-            m_esc = _escape_prom_label(method)
-            r_esc = _escape_prom_label(route)
-            s_esc = _escape_prom_label(status)
-            lines.append(f'ocr_http_requests_total{{method="{m_esc}",route="{r_esc}",status="{s_esc}"}} {count}')
-
-        lines.extend(
-            [
-                "# HELP ocr_http_request_duration_seconds HTTP API request duration histogram in seconds.",
-                "# TYPE ocr_http_request_duration_seconds histogram",
-            ]
-        )
-        for bound in _DURATION_BUCKETS:
-            lines.append(f'ocr_http_request_duration_seconds_bucket{{le="{bound}"}} {bucket_counts[bound]}')
-        lines.append(f'ocr_http_request_duration_seconds_bucket{{le="+Inf"}} {dur_count}')
-        lines.append(f"ocr_http_request_duration_seconds_sum {dur_sum:.6f}")
-        lines.append(f"ocr_http_request_duration_seconds_count {dur_count}")
-
-        lines.extend(
-            [
-                "# HELP ocr_cache_hits_total Total Cache-Aside hits.",
-                "# TYPE ocr_cache_hits_total counter",
-                f"ocr_cache_hits_total {cache_hits}",
-                "# HELP ocr_cache_misses_total Total Cache-Aside misses.",
-                "# TYPE ocr_cache_misses_total counter",
-                f"ocr_cache_misses_total {cache_misses}",
-                "# HELP ocr_fingerprint_cache_hits_total Total OCR SHA256 fingerprint cache hits.",
-                "# TYPE ocr_fingerprint_cache_hits_total counter",
-                f"ocr_fingerprint_cache_hits_total {ocr_hits}",
-                "# HELP ocr_fingerprint_cache_misses_total Total OCR SHA256 fingerprint cache misses.",
-                "# TYPE ocr_fingerprint_cache_misses_total counter",
-                f"ocr_fingerprint_cache_misses_total {ocr_misses}",
-                "# HELP ocr_rate_limit_blocked_total Total requests rejected by sliding window rate limiter.",
-                "# TYPE ocr_rate_limit_blocked_total counter",
-                f"ocr_rate_limit_blocked_total {int(rate_limit_blocked)}",
-            ]
-        )
-        return "\n".join(lines) + "\n"
+        """生成符合 Prometheus Text Exposition Format 0.0.4 的标准监控文本（多 Worker 时自动聚合全进程指标）。"""
+        self._refresh_runtime_gauges(cache_stats=cache_stats, rate_limit_blocked=rate_limit_blocked)
+        if is_prometheus_multiprocess_enabled():
+            return self.render_prometheus_multiprocess()
+        return generate_latest(_LOCAL_PROM_REGISTRY).decode("utf-8")
 
 
 metrics_collector = MetricsCollector()
 
 
 class ObservabilityMiddleware:
-    """纯 ASGI 全链路观测中间件：自动注入 X-Request-ID 与 X-Response-Time-Ms 并采集接口指标（零 SSE 缓冲）。"""
+    """纯 ASGI 全链路观测中间件：自动注入 X-Request-ID（含日志 ContextVar）与耗时响应头并采集指标。"""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -266,6 +318,8 @@ class ObservabilityMiddleware:
         state = scope.setdefault("state", {})
         if isinstance(state, dict):
             state["request_id"] = req_id
+
+        req_id_token = set_request_id(req_id)
 
         path = str(scope.get("path") or "")
         method = str(scope.get("method") or "GET").upper()
@@ -289,6 +343,7 @@ class ObservabilityMiddleware:
         try:
             await self.app(scope, receive, send_wrapper)
         finally:
+            reset_request_id(req_id_token)
             elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
             if is_api:
                 matched_route = scope.get("route")

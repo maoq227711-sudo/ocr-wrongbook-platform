@@ -3,7 +3,8 @@
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.core.response import ok
+from app.core.config import get_settings
+from app.core.response import BusinessException, ERR_FORBIDDEN, ok
 from app.core.security import get_current_user, require_roles
 from app.core.tenant import get_user_tenant_id
 from app.infra.cache import get_cache
@@ -14,14 +15,25 @@ from app.services.analytics_service import get_class_top_errors, get_personal_ov
 router = APIRouter(prefix="/analytics", tags=["学情看板"])
 
 
+def _assert_bypass_cache_allowed(bypass_cache: bool, current_user: User) -> None:
+    """防止生产环境普通用户滥用 bypass_cache=true 穿透缓存打垮数据库。"""
+    if bypass_cache and get_settings().is_production_mode and current_user.role != "admin":
+        raise BusinessException(
+            "生产环境仅管理员可使用 bypass_cache 绕过缓存直查数据库",
+            code=ERR_FORBIDDEN,
+            http_status=403,
+        )
+
+
 @router.get("/overview", summary="个人学情看板数据（支持 Cache-Aside 高并发缓存加速）")
 def analytics_overview(
     days: int = Query(default=30, ge=7, le=90),
-    bypass_cache: bool = Query(default=False, description="是否跳过缓存直查数据库（用于压测对比）"),
+    bypass_cache: bool = Query(default=False, description="是否跳过缓存直查数据库（生产仅限管理员）"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
     """获取当前登录用户的综合错题统计图表数据，默认命中 120s 热点缓存。"""
+    _assert_bypass_cache_allowed(bypass_cache, current_user)
     cache = get_cache()
     cache_key = f"analytics:overview:{current_user.id}:{days}"
     if not bypass_cache:
@@ -44,6 +56,7 @@ def analytics_class_top_errors(
     current_user: User = Depends(require_roles("teacher", "admin")),
 ) -> dict:
     """教师仅可聚合所属租户学生高频错题排行（admin 可看全局），缓存键按租户命名空间严格隔离。"""
+    _assert_bypass_cache_allowed(bypass_cache, current_user)
     cache = get_cache()
     tenant_scope = None if current_user.role == "admin" else get_user_tenant_id(current_user)
     tenant_key = tenant_scope or "GLOBAL"

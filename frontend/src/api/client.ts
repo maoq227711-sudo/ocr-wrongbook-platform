@@ -1,4 +1,4 @@
-/** 统一 Axios HTTP 客户端：自动注入 JWT 令牌、解包响应信封、401 单飞自动续期与 authStore 同步 */
+/** 统一 Axios HTTP 客户端：纯内存 Access Token（防 XSS 窃取）、401 单飞静默换票与 authStore 同步 */
 
 import axios, { AxiosError, AxiosHeaders, type InternalAxiosRequestConfig } from "axios";
 import { message } from "antd";
@@ -25,9 +25,35 @@ interface AuthSyncHandlers {
   onSessionExpired: () => void;
 }
 
+// Access Token 仅保存于 JS 运行时内存，严禁写入 localStorage，刷新页面通过 HttpOnly Refresh Cookie 静默换票
+let memoryAccessToken: string | null = null;
 let authSyncHandlers: AuthSyncHandlers | null = null;
 // 会话代次版本号：登出或切号时递增，阻断在途 /auth/refresh 响应回写已登出用户的令牌（防登出复活）
 let authSessionEpoch = 0;
+
+// 主动清理旧版本可能遗留在 localStorage 中的明文 Access Token
+try {
+  if (typeof localStorage !== "undefined") {
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+  }
+} catch {
+  // 忽略无存储环境
+}
+
+export function getAccessToken(): string | null {
+  return memoryAccessToken;
+}
+
+export function setAccessToken(token: string | null): void {
+  memoryAccessToken = token;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+  } catch {
+    // 忽略无存储环境
+  }
+}
 
 export function registerAuthSyncHandlers(handlers: AuthSyncHandlers): void {
   authSyncHandlers = handlers;
@@ -74,9 +100,13 @@ export async function refreshAccessTokenOnce(): Promise<string | null> {
         const nextToken = res.data?.data?.access_token || null;
         const nextUser = res.data?.data?.user;
         if (nextToken) {
-          localStorage.setItem(AUTH_TOKEN_KEY, nextToken);
+          setAccessToken(nextToken);
           if (nextUser) {
-            localStorage.setItem(AUTH_USER_KEY, JSON.stringify(nextUser));
+            try {
+              sessionStorage.setItem(AUTH_USER_KEY, JSON.stringify(nextUser));
+            } catch {
+              // 忽略存储异常
+            }
           }
           authSyncHandlers?.onTokenRefreshed(nextToken, nextUser);
         }
@@ -92,12 +122,18 @@ export async function refreshAccessTokenOnce(): Promise<string | null> {
 
 function clearLocalAuthAndRedirect(serverMsg?: string): void {
   bumpAuthSessionEpoch();
+  setAccessToken(null);
   if (authSyncHandlers) {
     authSyncHandlers.onSessionExpired();
   } else {
-    localStorage.removeItem(AUTH_TOKEN_KEY);
-    localStorage.removeItem(AUTH_USER_KEY);
-    localStorage.removeItem("ocr_wrongbook_basket");
+    try {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      localStorage.removeItem(AUTH_USER_KEY);
+      localStorage.removeItem("ocr_wrongbook_basket");
+      sessionStorage.removeItem(AUTH_USER_KEY);
+    } catch {
+      // 忽略存储异常
+    }
   }
   if (!window.location.pathname.startsWith("/login")) {
     message.warning(serverMsg || "登录已过期，请重新登录");
@@ -109,7 +145,7 @@ http.interceptors.request.use((config) => {
   const reqUrl = String(config.url || "");
   // /auth/refresh 依赖 HttpOnly Refresh Cookie，无需注入可能已过期或被撤销的旧 Access Token
   if (!reqUrl.includes("/auth/refresh")) {
-    const token = localStorage.getItem(AUTH_TOKEN_KEY);
+    const token = getAccessToken();
     if (token) {
       const headers = AxiosHeaders.from(config.headers);
       headers.set("Authorization", `Bearer ${token}`);
@@ -139,7 +175,9 @@ http.interceptors.response.use(
       reqUrl.includes("/auth/login") ||
       reqUrl.includes("/auth/register") ||
       reqUrl.includes("/auth/refresh") ||
-      reqUrl.includes("/auth/logout");
+      reqUrl.includes("/auth/logout") ||
+      reqUrl.includes("/auth/password-reset") ||
+      reqUrl.includes("/auth/oidc");
 
     if (status === 401 && originalConfig && !originalConfig._retry && !isAuthEndpoint) {
       originalConfig._retry = true;

@@ -7,7 +7,51 @@ export interface UserInfo {
   username: string;
   display_name: string;
   role: UserRole;
+  tenant_id?: string;
+  is_active?: boolean;
   created_at: string;
+}
+
+export interface AdminTenantItem {
+  id: string;
+  name: string;
+  max_papers_per_user: number;
+  daily_ocr_quota: number;
+  max_active_ocr_tasks: number;
+  has_teacher_invite_code: boolean;
+  teacher_invite_code: string;
+  allow_public_register: boolean;
+  is_active: boolean;
+  user_count: number;
+  active_ocr_tasks: number;
+  created_at: string | null;
+}
+
+export interface AdminUserItem {
+  id: number;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  tenant_id: string;
+  is_active: boolean;
+  paper_count: number;
+  question_count: number;
+  created_at: string | null;
+}
+
+export interface AuditLogItem {
+  id: number;
+  actor_user_id: number | null;
+  actor_username: string;
+  actor_role: string;
+  tenant_id: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  detail: Record<string, unknown>;
+  ip_address: string;
+  request_id: string;
+  created_at: string | null;
 }
 
 export interface ApiEnvelope<T> {
@@ -30,6 +74,7 @@ export interface HealthInfo {
 
 export interface TagItem {
   id: number;
+  tenant_id?: string | null;
   subject: string;
   name: string;
   parent_id: number | null;

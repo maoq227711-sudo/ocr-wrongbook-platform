@@ -1,22 +1,41 @@
-# 生产与论文答辩全栈容器编排（PostgreSQL + Redis + MinIO + FastAPI + Celery Worker + Nginx Frontend）
+# 生产与论文答辩全栈容器编排（PostgreSQL+pgvector + 独立 migrate 任务 + Redis + MinIO + FastAPI + Celery Worker + Nginx）
 # 注意：8GB 内存 Windows 开发机推荐直接运行 scripts/dev-start.ps1 本地轻量模式；
 # 云服务器或 >=16GB 内存机器可执行 `docker compose up -d --build` 一键拉起全栈生产环境。
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-ocr_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ocr_pass}
       POSTGRES_DB: ${POSTGRES_DB:-ocr_wrongbook}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-ocr_app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-ocr_app_pass}
     volumes:
       - pg_data:/var/lib/postgresql/data
+      - ./deploy/postgres_init_app_role.sh:/docker-entrypoint-initdb.d/01-init-app-role.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-ocr_user} -d $${POSTGRES_DB:-ocr_wrongbook}"]
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # 独立一次性数据库迁移与 Fail-Closed RLS 初始化服务，避免多副本并发启动触发迁移竞态
+  migrate:
+    build: ./backend
+    restart: "no"
+    command: ["python", "scripts/migrate.py"]
+    volumes:
+      - ./deploy/postgres_rls.sql:/app/deploy/postgres_rls.sql:ro
+    environment:
+      APP_MODE: docker
+      MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ocr_user}:${POSTGRES_PASSWORD:-ocr_pass}@postgres:5432/${POSTGRES_DB:-ocr_wrongbook}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ocr_user}:${POSTGRES_PASSWORD:-ocr_pass}@postgres:5432/${POSTGRES_DB:-ocr_wrongbook}
+      AUTO_SEED_DEMO: ${AUTO_SEED_DEMO:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   redis:
     image: redis:7-alpine
@@ -45,7 +64,8 @@ services:
     restart: unless-stopped
     environment:
       APP_MODE: docker
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ocr_user}:${POSTGRES_PASSWORD:-ocr_pass}@postgres:5432/${POSTGRES_DB:-ocr_wrongbook}
+      # 应用运行时强制使用非 SUPERUSER / NOBYPASSRLS 的最小权限角色连接，确保 PostgreSQL RLS 真实生效
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_APP_USER:-ocr_app}:${POSTGRES_APP_PASSWORD:-ocr_app_pass}@postgres:5432/${POSTGRES_DB:-ocr_wrongbook}
       STORAGE_BACKEND: minio
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
@@ -57,6 +77,7 @@ services:
       CACHE_BACKEND: redis
       CACHE_REDIS_URL: redis://redis:6379/2
       RATE_LIMIT_BACKEND: redis
+      RETRIEVER_BACKEND: ${RETRIEVER_BACKEND:-pgvector}
       # 生产启动会强制校验非默认值（Fail-Fast），部署前务必在 .env 中替换为高熵随机密钥
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-please-change-jwt-secret-in-prod-2026}
       FILE_SIGN_SECRET_KEY: ${FILE_SIGN_SECRET_KEY:-please-change-file-sign-secret-in-prod-2026}
@@ -64,12 +85,13 @@ services:
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prom_multiproc
     ports:
       # 仅向宿主机本机环回暴露调试端口，公网统一经由 frontend Nginx 反向代理进入
       - "127.0.0.1:8000:8000"
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       minio:
@@ -87,7 +109,7 @@ services:
     command: celery -A app.infra.task_queue:celery_app worker --loglevel=info --concurrency=2
     environment:
       APP_MODE: docker
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ocr_user}:${POSTGRES_PASSWORD:-ocr_pass}@postgres:5432/${POSTGRES_DB:-ocr_wrongbook}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_APP_USER:-ocr_app}:${POSTGRES_APP_PASSWORD:-ocr_app_pass}@postgres:5432/${POSTGRES_DB:-ocr_wrongbook}
       STORAGE_BACKEND: minio
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
@@ -103,8 +125,8 @@ services:
       TEACHER_INVITE_CODE: ${TEACHER_INVITE_CODE:-TEACHER-2026}
       OCR_INTRA_OP_THREADS: 4
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       minio:

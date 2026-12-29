@@ -57,23 +57,31 @@ def test_auth_lifecycle_and_guards(client: TestClient) -> None:
 
 
 def test_tag_tree_and_role_rbac(client: TestClient) -> None:
-    """验证树形知识点标签创建、学科一致性校验与学生越权删除拦截（403）。"""
+    """验证树形知识点标签创建（仅教师/管理员）、学科一致性校验与学生越权增删拦截（403）。"""
     stu_headers = register_and_login(client, "stu_tag_user", role="student")
     tea_headers = register_and_login(client, "tea_tag_user", role="teacher")
 
-    # 创建一级章节标签
-    parent_resp = client.post(
+    # 普通学生尝试创建标签 -> 403 Forbidden（防止污染租户/全局标签字典）
+    forbid_create = client.post(
         "/api/v1/tags",
         headers=stu_headers,
+        json={"subject": "高等数学", "name": "学生越权标签"},
+    )
+    assert forbid_create.status_code == 403
+
+    # 教师创建本租户一级章节标签
+    parent_resp = client.post(
+        "/api/v1/tags",
+        headers=tea_headers,
         json={"subject": "高等数学", "name": "级数"},
     )
     assert parent_resp.status_code == 200
     parent_id = parent_resp.json()["data"]["id"]
 
-    # 创建二级子标签
+    # 教师创建二级子标签
     child_resp = client.post(
         "/api/v1/tags",
-        headers=stu_headers,
+        headers=tea_headers,
         json={"subject": "高等数学", "name": "幂级数展开", "parent_id": parent_id},
     )
     assert child_resp.status_code == 200
@@ -82,7 +90,7 @@ def test_tag_tree_and_role_rbac(client: TestClient) -> None:
     # 跨学科挂载子标签应被拒绝
     bad_child = client.post(
         "/api/v1/tags",
-        headers=stu_headers,
+        headers=tea_headers,
         json={"subject": "大学物理", "name": "错误归属", "parent_id": parent_id},
     )
     assert bad_child.status_code == 400

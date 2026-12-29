@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.time_utils import utcnow_naive
 from app.models.question import WrongQuestion
 from app.models.review import ReviewLog
 from app.services.export_service import ERROR_REASON_LABELS
@@ -13,10 +14,17 @@ from app.services.export_service import ERROR_REASON_LABELS
 
 def get_personal_overview(db: Session, user_id: int, days: int = 30) -> dict:
     """计算指定用户近 N 天学情看板统计指标。"""
-    now = datetime.utcnow()
+    now = utcnow_naive()
     start_date = (now - timedelta(days=days - 1)).date()
 
-    questions = list(db.scalars(select(WrongQuestion).where(WrongQuestion.user_id == user_id)).all())
+    questions = list(
+        db.scalars(
+            select(WrongQuestion).where(
+                WrongQuestion.user_id == user_id,
+                WrongQuestion.deleted_at.is_(None),
+            )
+        ).all()
+    )
     logs = list(
         db.scalars(
             select(ReviewLog).where(
@@ -144,7 +152,7 @@ def get_class_top_errors(
     """教师/管理员端：聚合本租户（或管理员全平台）高频错题 Top N，严格防止跨租户数据串读。"""
     from app.models.user import User
 
-    stmt = select(WrongQuestion)
+    stmt = select(WrongQuestion).where(WrongQuestion.deleted_at.is_(None))
     if tenant_id:
         stmt = stmt.join(User, WrongQuestion.user_id == User.id).where(User.tenant_id == tenant_id)
     if subject:

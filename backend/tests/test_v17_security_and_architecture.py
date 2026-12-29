@@ -25,6 +25,10 @@ def _register_and_login(
     role: str = "student",
     tenant_id: str = "default",
 ) -> dict[str, str]:
+    from tests.conftest import ensure_test_tenant
+
+    if tenant_id != "default":
+        ensure_test_tenant(tenant_id, teacher_invite_code=get_settings().TEACHER_INVITE_CODE)
     payload: dict = {
         "username": username,
         "password": password,

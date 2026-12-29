@@ -13,9 +13,10 @@ def test_wrongbook_crud_dedup_and_ai_suggest(client: TestClient) -> None:
     """验证错题新建、实时查重预警（>=0.85）、一键累加错次、多维检索、AI 离线推荐与越权 403。"""
     stu1 = register_and_login(client, "wb_stu1", role="student")
     stu2 = register_and_login(client, "wb_stu2", role="student")
+    tea1 = register_and_login(client, "wb_tea1", role="teacher")
 
-    # 准备标签
-    tag_resp = client.post("/api/v1/tags", headers=stu1, json={"subject": "数据结构", "name": "二叉树遍历"})
+    # 准备本租户知识点标签（由教师维护）
+    tag_resp = client.post("/api/v1/tags", headers=tea1, json={"subject": "数据结构", "name": "二叉树遍历"})
     assert tag_resp.status_code == 200
     tag_id = tag_resp.json()["data"]["id"]
 

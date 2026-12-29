@@ -239,15 +239,17 @@ def test_langchain_online_bind_tools_react_loop_and_idor_guard(client: TestClien
 
 
 def test_agent_evaluation_benchmark_suite_passes() -> None:
-    """运行 10 用例自动化 Agent 评测套件，锁定工具选择/参数提取/多轮记忆/无幻觉溯源 100% 达标。"""
+    """运行 36 用例自动化 Agent 评测套件（含对抗与跨租户越权探测），锁定全指标 100% 达标。"""
     from benchmarks.eval_agent import run_agent_evaluation
 
     report = run_agent_evaluation()
-    assert report["total_cases"] == 10
+    assert report["total_cases"] >= 30
     assert report["tool_selection_accuracy"] == 1.0
     assert report["arg_extraction_accuracy"] == 1.0
     assert report["memory_consistency_rate"] == 1.0
     assert report["grounded_citation_rate"] == 1.0
+    assert report["cross_tenant_isolation_pass_rate"] == 1.0
+    assert report["isolation_violations"] == 0
     assert report["p95_latency_ms"] < 500.0
 
 
@@ -808,8 +810,8 @@ def test_hard_delete_purges_db_disk_orphan_image_and_agent_memory(client: TestCl
     assert any(c["question_id"] == q_solo for c in d_hit["question_cards"])
     assert q_solo in d_hit["memory_snapshot"]["entities"]["last_question_ids"]
 
-    # 执行硬删除
-    del_solo = client.delete(f"/api/v1/questions/{q_solo}", headers=headers_a)
+    # 执行彻底物理硬删除（permanent=true）
+    del_solo = client.delete(f"/api/v1/questions/{q_solo}?permanent=true", headers=headers_a)
     assert del_solo.status_code == 200
     assert del_solo.json()["data"]["deleted_id"] == q_solo
 
@@ -909,7 +911,7 @@ def test_hard_delete_purges_db_disk_orphan_image_and_agent_memory(client: TestCl
     assert q_shared in hit_shared.json()["data"]["memory_snapshot"]["entities"]["last_question_ids"]
 
     # 删除 q_shared，断言 DB 与记忆已清除，但共享磁盘原图必须保留（200）
-    del_shared = client.delete(f"/api/v1/questions/{q_shared}", headers=headers_a)
+    del_shared = client.delete(f"/api/v1/questions/{q_shared}?permanent=true", headers=headers_a)
     assert del_shared.status_code == 200
     assert del_shared.json()["data"]["deleted_id"] == q_shared
 
@@ -945,8 +947,8 @@ def test_same_session_sqlite_id_reuse_after_delete(client: TestClient) -> None:
     assert q_tail in d_old["memory_snapshot"]["entities"]["last_question_ids"]
     assert any(c["question_id"] == q_tail for c in d_old["question_cards"])
 
-    # 2. 硬删除 q_tail，触发当前会话写入墓碑
-    del_resp = client.delete(f"/api/v1/questions/{q_tail}", headers=headers)
+    # 2. 彻底物理删除 q_tail，触发当前会话写入墓碑并释放末尾主键供 SQLite 复用验证
+    del_resp = client.delete(f"/api/v1/questions/{q_tail}?permanent=true", headers=headers)
     assert del_resp.status_code == 200
     assert del_resp.json()["data"]["deleted_id"] == q_tail
 

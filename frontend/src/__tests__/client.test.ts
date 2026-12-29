@@ -9,7 +9,7 @@ vi.mock("antd", () => ({
   },
 }));
 
-import { AUTH_TOKEN_KEY, http } from "../api/client";
+import { AUTH_TOKEN_KEY, getAccessToken, http } from "../api/client";
 import { useAuthStore } from "../stores/authStore";
 
 function make401Error(config: InternalAxiosRequestConfig, msg = "登录凭证已过期") {
@@ -88,7 +88,9 @@ describe("Axios 401 单飞自动续期拦截器", () => {
     try {
       const [r1, r2] = await Promise.all([http.get("/questions"), http.get("/tags")]);
       expect(refreshCalls).toBe(1);
-      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBe("fresh_access_token");
+      // Access Token 必须仅存于内存，严禁写入 localStorage（防 XSS 窃取）
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+      expect(getAccessToken()).toBe("fresh_access_token");
       expect(useAuthStore.getState().token).toBe("fresh_access_token");
       expect(r1.data.data.token).toBe("Bearer fresh_access_token");
       expect(r2.data.data.token).toBe("Bearer fresh_access_token");
@@ -117,6 +119,7 @@ describe("Axios 401 单飞自动续期拦截器", () => {
       await expect(http.get("/questions")).rejects.toBeTruthy();
       expect(refreshCalls).toBe(1);
       expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+      expect(getAccessToken()).toBeNull();
       expect(useAuthStore.getState().token).toBeNull();
       expect(useAuthStore.getState().user).toBeNull();
     } finally {

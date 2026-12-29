@@ -3,17 +3,19 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Integer, String, event
+from sqlalchemy import Boolean, DateTime, Integer, String, event, true as sa_true
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
+from app.core.time_utils import utcnow_naive
 from app.infra.database import Base
 
 DEFAULT_MAX_PAPERS_PER_USER = 200
 DEFAULT_DAILY_OCR_QUOTA = 300
+DEFAULT_MAX_ACTIVE_OCR_TASKS = 20
 
 
 class Tenant(Base):
-    """独立租户实体表：管理各学校/组织命名空间、配额上限与启停状态。"""
+    """独立租户实体表：管理各学校/组织命名空间、配额上限、租户级邀请码与启停状态。"""
 
     __tablename__ = "tenants"
 
@@ -21,8 +23,13 @@ class Tenant(Base):
     name: Mapped[str] = mapped_column(String(128), nullable=False, default="默认租户")
     max_papers_per_user: Mapped[int] = mapped_column(Integer, nullable=False, default=DEFAULT_MAX_PAPERS_PER_USER)
     daily_ocr_quota: Mapped[int] = mapped_column(Integer, nullable=False, default=DEFAULT_DAILY_OCR_QUOTA)
-    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
-    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
+    max_active_ocr_tasks: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=DEFAULT_MAX_ACTIVE_OCR_TASKS, server_default="20"
+    )
+    teacher_invite_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    allow_public_register: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_naive)
 
     users = relationship("User", back_populates="tenant")
 

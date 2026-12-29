@@ -5,8 +5,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.rate_limit import enforce_rate_limit
-from app.core.response import ok
+from app.core.response import BusinessException, ERR_VALIDATION, ok
 from app.core.security import get_current_user
+from app.core.ssrf import validate_outbound_url
 from app.core.tenant import get_user_tenant_id
 from app.infra.database import get_db
 from app.models.user import User
@@ -66,6 +67,12 @@ def chat_with_agent(
         tenant_id=get_user_tenant_id(current_user),
         user_id=current_user.id,
     )
+    if payload.mode == "online" and payload.base_url and payload.base_url.strip():
+        try:
+            validate_outbound_url(payload.base_url, allow_localhost_in_dev=True)
+        except ValueError as exc:
+            raise BusinessException(f"外部模型接口地址未通过安全校验：{exc}", code=ERR_VALIDATION, http_status=400) from exc
+
     result = wrongbook_agent.run(
         db=db,
         user=current_user,

@@ -3,14 +3,15 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.rate_limit import enforce_rate_limit
 from app.core.response import BusinessException, ERR_CONFLICT, ERR_NOT_FOUND, ERR_VALIDATION, ok
 from app.core.security import assert_owner_or_admin, get_current_user, sign_file_url
-from app.core.tenant import get_user_tenant_id
+from app.core.tenant import acquire_tenant_quota_lock, check_ocr_quota_and_queue, get_user_tenant_id
+from app.core.time_utils import utcnow_naive
 from app.infra.database import get_db
 from app.infra.storage import StorageBackend, get_storage
 from app.infra.task_queue import get_task_queue
@@ -48,21 +49,6 @@ def submit_ocr_tasks(
 ) -> dict:
     """为前端框选的多个归一化区域创建 PENDING 任务并立即异步投递（含限流与队列背压保护）。"""
     enforce_rate_limit(request, "ocr_submit", limit=40, window_seconds=60)
-
-    # 队列背压保护：防止突发海量切题打爆本地 CPU/内存
-    active_depth = int(
-        db.scalar(
-            select(func.count(OcrTask.id)).where(OcrTask.status.in_(["PENDING", "PROCESSING"]))
-        )
-        or 0
-    )
-    max_depth = get_settings().OCR_MAX_QUEUE_DEPTH
-    if active_depth >= max_depth:
-        raise BusinessException(
-            f"当前 OCR 异步队列积压已达上限（{active_depth}/{max_depth}），请稍后重试",
-            code=50301,
-            http_status=503,
-        )
 
     paper = db.get(ExamPaper, payload.paper_id)
     if paper is None:
@@ -110,23 +96,29 @@ def submit_ocr_tasks(
                 # 自动切分失败时回退原选框，不影响主流程
                 pass
 
-    created_tasks: list[OcrTask] = []
-    for box_dict in effective_boxes:
-        task = OcrTask(
-            user_id=paper.user_id,
-            paper_id=paper.id,
-            page_no=payload.page_no,
-            crop_box_json=box_dict,
-            preprocess_options_json=preprocess_dict,
-            formula_enabled=payload.enable_formula,
-            status="PENDING",
-        )
-        db.add(task)
-        created_tasks.append(task)
+    owner_user = current_user if paper.user_id == current_user.id else (db.get(User, paper.user_id) or current_user)
+    owner_tid = get_user_tenant_id(owner_user)
 
-    db.commit()
-    for task in created_tasks:
-        db.refresh(task)
+    # 在拆题最终任务数确定后，按租户锁串行校验全局背压、单租户在途上限（503）与日配额（429）
+    created_tasks: list[OcrTask] = []
+    with acquire_tenant_quota_lock(owner_tid):
+        check_ocr_quota_and_queue(db, owner_user, requested_count=len(effective_boxes))
+        for box_dict in effective_boxes:
+            task = OcrTask(
+                user_id=paper.user_id,
+                paper_id=paper.id,
+                page_no=payload.page_no,
+                crop_box_json=box_dict,
+                preprocess_options_json=preprocess_dict,
+                formula_enabled=payload.enable_formula,
+                status="PENDING",
+            )
+            db.add(task)
+            created_tasks.append(task)
+
+        db.commit()
+        for task in created_tasks:
+            db.refresh(task)
 
     queue = get_task_queue()
     for task in created_tasks:
@@ -137,7 +129,6 @@ def submit_ocr_tasks(
         if auto_split_applied
         else f"已提交 {len(created_tasks)} 个异步识别任务"
     )
-    owner_tid = _resolve_owner_tenant_id(db, paper.user_id, current_user)
     return ok(
         {
             "task_ids": [t.id for t in created_tasks],
@@ -189,29 +180,40 @@ def get_ocr_task(
     return ok(_serialize_task(task, tenant_id=_resolve_owner_tenant_id(db, task.user_id, current_user)))
 
 
-@router.post("/tasks/{task_id}/retry", summary="重新触发 OCR 异步识别任务（防并发重入）")
+@router.post("/tasks/{task_id}/retry", summary="重新触发 OCR 异步识别任务（防并发重入与配额绕过）")
 def retry_ocr_task(
     task_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """将已结束（FAILED/SUCCESS）的 OCR 任务重置为 PENDING 并重新入队；拒绝重复投递执行中任务。"""
+    """将已结束（FAILED/SUCCESS）的 OCR 任务原子重置为 PENDING 并受限流/租户配额保护后重新入队。"""
+    enforce_rate_limit(request, "ocr_retry", limit=30, window_seconds=60)
     task = db.get(OcrTask, task_id)
     if task is None:
         raise BusinessException("OCR 任务不存在", code=ERR_NOT_FOUND, http_status=404)
     assert_owner_or_admin(task.user_id, current_user)
 
-    if task.status in {"PENDING", "PROCESSING"}:
-        raise BusinessException("该任务正在排队或识别中，请勿重复提交", code=ERR_CONFLICT, http_status=409)
+    owner_user = current_user if task.user_id == current_user.id else (db.get(User, task.user_id) or current_user)
+    owner_tid = get_user_tenant_id(owner_user)
 
-    task.status = "PENDING"
-    task.error_message = None
-    task.updated_at = datetime.utcnow()
-    db.commit()
-    db.refresh(task)
+    with acquire_tenant_quota_lock(owner_tid):
+        check_ocr_quota_and_queue(db, owner_user, requested_count=1)
+        # 原子条件更新防双并发重入：仅当状态非 PENDING/PROCESSING 时允许重置入队
+        now = utcnow_naive()
+        res = db.execute(
+            update(OcrTask)
+            .where(OcrTask.id == task_id, OcrTask.status.notin_(["PENDING", "PROCESSING"]))
+            .values(status="PENDING", error_message=None, updated_at=now)
+        )
+        if res.rowcount != 1:
+            db.rollback()
+            raise BusinessException("该任务正在排队或识别中，请勿重复提交", code=ERR_CONFLICT, http_status=409)
+        db.commit()
+        db.refresh(task)
 
     get_task_queue().enqueue_ocr_task(task.id)
-    return ok(_serialize_task(task, tenant_id=_resolve_owner_tenant_id(db, task.user_id, current_user)), message="任务已重新提交")
+    return ok(_serialize_task(task, tenant_id=owner_tid), message="任务已重新提交")
 
 
 @router.post("/tasks/{task_id}/split", summary="将含多道题的大选框任务自动按题拆分为多道独立任务")
@@ -252,36 +254,40 @@ def split_ocr_task_into_questions(
     pw = float(parent_box.get("w", 1.0))
     ph = float(parent_box.get("h", 1.0))
 
-    new_tasks: list[OcrTask] = []
-    for sub in seg["boxes"]:
-        mapped_box = {
-            "x": round(max(0.0, min(0.99, px + sub["x"] * pw)), 4),
-            "y": round(max(0.0, min(0.99, py + sub["y"] * ph)), 4),
-            "w": round(max(0.02, min(1.0 - max(0.0, px + sub["x"] * pw), sub["w"] * pw)), 4),
-            "h": round(max(0.02, min(1.0 - max(0.0, py + sub["y"] * ph), sub["h"] * ph)), 4),
-            "label": sub.get("label"),
-        }
-        nt = OcrTask(
-            user_id=task.user_id,
-            paper_id=task.paper_id,
-            page_no=task.page_no,
-            crop_box_json=mapped_box,
-            preprocess_options_json=task.preprocess_options_json,
-            formula_enabled=task.formula_enabled,
-            status="PENDING",
-        )
-        db.add(nt)
-        new_tasks.append(nt)
+    owner_user = current_user if task.user_id == current_user.id else (db.get(User, task.user_id) or current_user)
+    owner_tid = get_user_tenant_id(owner_user)
 
-    db.commit()
-    for nt in new_tasks:
-        db.refresh(nt)
+    new_tasks: list[OcrTask] = []
+    with acquire_tenant_quota_lock(owner_tid):
+        check_ocr_quota_and_queue(db, owner_user, requested_count=len(seg["boxes"]))
+        for sub in seg["boxes"]:
+            mapped_box = {
+                "x": round(max(0.0, min(0.99, px + sub["x"] * pw)), 4),
+                "y": round(max(0.0, min(0.99, py + sub["y"] * ph)), 4),
+                "w": round(max(0.02, min(1.0 - max(0.0, px + sub["x"] * pw), sub["w"] * pw)), 4),
+                "h": round(max(0.02, min(1.0 - max(0.0, py + sub["y"] * ph), sub["h"] * ph)), 4),
+                "label": sub.get("label"),
+            }
+            nt = OcrTask(
+                user_id=task.user_id,
+                paper_id=task.paper_id,
+                page_no=task.page_no,
+                crop_box_json=mapped_box,
+                preprocess_options_json=task.preprocess_options_json,
+                formula_enabled=task.formula_enabled,
+                status="PENDING",
+            )
+            db.add(nt)
+            new_tasks.append(nt)
+
+        db.commit()
+        for nt in new_tasks:
+            db.refresh(nt)
 
     queue = get_task_queue()
     for nt in new_tasks:
         queue.enqueue_ocr_task(nt.id)
 
-    owner_tid = _resolve_owner_tenant_id(db, task.user_id, current_user)
     return ok(
         {
             "task_ids": [t.id for t in new_tasks],
