@@ -161,14 +161,14 @@ def test_pg_rls_context_resets_after_request_and_fails_closed(client):
 
 
 def test_pure_asgi_middleware_order_and_app_version(client):
-    """P0-4: ObservabilityMiddleware 位于最外层、版本为 1.7.0、EdgeStaticCacheMiddleware 为纯 ASGI。"""
+    """P0-4: ObservabilityMiddleware 位于最外层、版本为 2.0.0、EdgeStaticCacheMiddleware 为纯 ASGI。"""
     from starlette.middleware.base import BaseHTTPMiddleware
 
     from app.core.observability import ObservabilityMiddleware
     from app.main import EdgeStaticCacheMiddleware, create_app
 
     app = create_app()
-    assert app.version == "1.7.0"
+    assert app.version == "2.0.0"
     assert not issubclass(ObservabilityMiddleware, BaseHTTPMiddleware)
     assert not issubclass(EdgeStaticCacheMiddleware, BaseHTTPMiddleware)
 

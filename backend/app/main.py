@@ -106,7 +106,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.APP_NAME,
         description="基于轻量 OCR（RapidOCR / ONNX Runtime）的试卷识别与错题归集辅助平台后端服务",
-        version="1.7.0",
+        version="2.0.0",
         docs_url="/docs",
         redoc_url="/redoc",
         lifespan=_app_lifespan,

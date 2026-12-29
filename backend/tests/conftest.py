@@ -14,8 +14,10 @@ _TEST_DB_PATH = _TEST_TMP_DIR / "test.db"
 _TEST_STORAGE_DIR = _TEST_TMP_DIR / "storage"
 _TEST_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-if _TEST_DB_PATH.exists():
-    _TEST_DB_PATH.unlink()
+if not os.environ.get("_PYTEST_CONFTEST_BOOTSTRAPPED"):
+    if _TEST_DB_PATH.exists():
+        _TEST_DB_PATH.unlink()
+    os.environ["_PYTEST_CONFTEST_BOOTSTRAPPED"] = "1"
 
 os.environ["APP_MODE"] = "local"
 os.environ["STORAGE_BACKEND"] = "local"
