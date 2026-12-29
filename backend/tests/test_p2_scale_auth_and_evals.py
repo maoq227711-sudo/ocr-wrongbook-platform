@@ -206,15 +206,27 @@ def test_p2_nginx_csp_tls_and_separated_migrate_service() -> None:
 
 def test_p2_expanded_ocr_and_agent_benchmarks() -> None:
     """OCR 基准样张须扩展至 >=50 张多场景样本；Agent 评测套件须扩展至 >=30 条（含越权/对抗/边界用例）。"""
+    import sys
+
     root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    from benchmarks.eval_agent import run_agent_evaluation
+
     gt_file = root / "benchmarks" / "sample_dataset" / "ground_truth.json"
     samples = json.loads(gt_file.read_text(encoding="utf-8"))
     assert len(samples) >= 50, f"OCR 基准集样张不足 50 张，当前仅 {len(samples)} 张"
+    for item in samples:
+        sample_img = root / "benchmarks" / "sample_dataset" / item["filename"]
+        assert sample_img.is_file(), f"缺少 OCR 基准样张文件：{sample_img}"
 
-    agent_report_file = root / "benchmarks" / "results" / "agent_eval_report.json"
-    report = json.loads(agent_report_file.read_text(encoding="utf-8"))
+    # 直接执行实时评测（不依赖未入库的 benchmarks/results/ 缓存产物，保证干净 CI 环境稳定可复现）
+    report = run_agent_evaluation()
     assert report["total_cases"] >= 30, f"Agent 评测用例不足 30 条，当前仅 {report['total_cases']} 条"
     assert report["tool_selection_accuracy"] >= 0.95
+    assert report["cross_tenant_isolation_pass_rate"] == 1.0
+    assert report["isolation_violations"] == 0
 
 
 def test_p2_review_fixes_rls_parser_oidc_no_admin_takeover_and_retriever_cache(client: TestClient) -> None:
