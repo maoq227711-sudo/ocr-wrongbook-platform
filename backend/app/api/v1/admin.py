@@ -74,15 +74,29 @@ class AdminUserUpdateRequest(BaseModel):
         return v
 
 
-def _serialize_tenant(db: Session, t: Tenant) -> dict:
-    user_cnt = int(db.scalar(select(func.count(User.id)).where(User.tenant_id == t.id)) or 0)
-    active_ocr = int(
-        db.scalar(
-            select(func.count(OcrTask.id))
-            .join(User, User.id == OcrTask.user_id)
-            .where(User.tenant_id == t.id, OcrTask.status.in_(["PENDING", "PROCESSING"]))
+def _serialize_tenant(
+    db: Session,
+    t: Tenant,
+    *,
+    user_count: int | None = None,
+    active_ocr_tasks: int | None = None,
+) -> dict:
+    user_cnt = (
+        int(user_count)
+        if user_count is not None
+        else int(db.scalar(select(func.count(User.id)).where(User.tenant_id == t.id)) or 0)
+    )
+    active_ocr = (
+        int(active_ocr_tasks)
+        if active_ocr_tasks is not None
+        else int(
+            db.scalar(
+                select(func.count(OcrTask.id))
+                .join(User, User.id == OcrTask.user_id)
+                .where(User.tenant_id == t.id, OcrTask.status.in_(["PENDING", "PROCESSING"]))
+            )
+            or 0
         )
-        or 0
     )
     return {
         "id": t.id,
@@ -114,7 +128,44 @@ def admin_list_tenants(
         kw = f"%{keyword.strip()}%"
         stmt = stmt.where(or_(Tenant.id.ilike(kw), Tenant.name.ilike(kw)))
     tenants = list(db.scalars(stmt).all())
-    return ok({"items": [_serialize_tenant(db, t) for t in tenants], "total": len(tenants)})
+    tenant_ids = [t.id for t in tenants]
+
+    # 使用 GROUP BY 单次批量聚合，彻底消除循环内 N+1 COUNT 查询
+    user_counts: dict[str, int] = {}
+    active_ocr_counts: dict[str, int] = {}
+    if tenant_ids:
+        for tid, cnt in db.execute(
+            select(User.tenant_id, func.count(User.id))
+            .where(User.tenant_id.in_(tenant_ids))
+            .group_by(User.tenant_id)
+        ).all():
+            user_counts[str(tid)] = int(cnt or 0)
+
+        for tid, cnt in db.execute(
+            select(User.tenant_id, func.count(OcrTask.id))
+            .join(OcrTask, OcrTask.user_id == User.id)
+            .where(
+                User.tenant_id.in_(tenant_ids),
+                OcrTask.status.in_(["PENDING", "PROCESSING"]),
+            )
+            .group_by(User.tenant_id)
+        ).all():
+            active_ocr_counts[str(tid)] = int(cnt or 0)
+
+    return ok(
+        {
+            "items": [
+                _serialize_tenant(
+                    db,
+                    t,
+                    user_count=user_counts.get(t.id, 0),
+                    active_ocr_tasks=active_ocr_counts.get(t.id, 0),
+                )
+                for t in tenants
+            ],
+            "total": len(tenants),
+        }
+    )
 
 
 @router.post("/tenants", summary="管理员：创建独立学校/机构租户")
@@ -239,31 +290,43 @@ def admin_list_users(
 
     total = int(db.scalar(count_stmt) or 0)
     rows = list(db.scalars(stmt.order_by(User.id.desc()).offset((page - 1) * page_size).limit(page_size)).all())
-    items = []
-    for u in rows:
-        paper_cnt = int(db.scalar(select(func.count(ExamPaper.id)).where(ExamPaper.user_id == u.id)) or 0)
-        q_cnt = int(
-            db.scalar(
-                select(func.count(WrongQuestion.id)).where(
-                    WrongQuestion.user_id == u.id,
-                    WrongQuestion.deleted_at.is_(None),
-                )
+    user_ids = [u.id for u in rows]
+
+    # 使用 GROUP BY 单次批量聚合，彻底消除循环内 N+1 COUNT 查询
+    paper_counts: dict[int, int] = {}
+    question_counts: dict[int, int] = {}
+    if user_ids:
+        for uid, cnt in db.execute(
+            select(ExamPaper.user_id, func.count(ExamPaper.id))
+            .where(ExamPaper.user_id.in_(user_ids))
+            .group_by(ExamPaper.user_id)
+        ).all():
+            paper_counts[int(uid)] = int(cnt or 0)
+
+        for uid, cnt in db.execute(
+            select(WrongQuestion.user_id, func.count(WrongQuestion.id))
+            .where(
+                WrongQuestion.user_id.in_(user_ids),
+                WrongQuestion.deleted_at.is_(None),
             )
-            or 0
-        )
-        items.append(
-            {
-                "id": u.id,
-                "username": u.username,
-                "display_name": u.display_name,
-                "role": u.role,
-                "tenant_id": u.tenant_id,
-                "is_active": bool(getattr(u, "is_active", True)),
-                "paper_count": paper_cnt,
-                "question_count": q_cnt,
-                "created_at": u.created_at.isoformat() if u.created_at else None,
-            }
-        )
+            .group_by(WrongQuestion.user_id)
+        ).all():
+            question_counts[int(uid)] = int(cnt or 0)
+
+    items = [
+        {
+            "id": u.id,
+            "username": u.username,
+            "display_name": u.display_name,
+            "role": u.role,
+            "tenant_id": u.tenant_id,
+            "is_active": bool(getattr(u, "is_active", True)),
+            "paper_count": paper_counts.get(u.id, 0),
+            "question_count": question_counts.get(u.id, 0),
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+        }
+        for u in rows
+    ]
     return ok({"items": items, "total": total, "page": page, "page_size": page_size})
 
 
@@ -376,3 +439,30 @@ def admin_list_audit_logs(
         for row in rows
     ]
     return ok({"items": items, "total": total, "page": page, "page_size": page_size})
+
+
+@router.post("/ocr/reclaim-stale", summary="管理员：巡检并回收超时僵死的 PROCESSING OCR 任务")
+def admin_reclaim_stale_ocr_tasks(
+    request: Request,
+    stale_after_seconds: int = Query(default=300, ge=30, le=86400),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_roles("admin")),
+) -> dict:
+    from app.infra.task_queue import reclaim_stale_processing_tasks
+
+    reclaimed = reclaim_stale_processing_tasks(stale_after_seconds=stale_after_seconds)
+    record_audit_log(
+        db,
+        actor=admin,
+        action="ocr.reclaim_stale",
+        resource_type="ocr_task",
+        resource_id="batch",
+        tenant_id=admin.tenant_id,
+        detail={"stale_after_seconds": stale_after_seconds, "reclaimed_count": reclaimed},
+        request=request,
+    )
+    db.commit()
+    return ok(
+        {"reclaimed_count": reclaimed, "stale_after_seconds": stale_after_seconds},
+        message=f"已完成僵死任务巡检，共回收重入队 {reclaimed} 条任务",
+    )

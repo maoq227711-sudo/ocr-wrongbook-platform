@@ -64,42 +64,22 @@ def submit_ocr_tasks(
 
     preprocess_dict = payload.preprocess_options.model_dump()
     effective_boxes = [box.model_dump() for box in payload.boxes]
-    auto_split_applied = False
+    auto_split_pending = False
 
-    # 双重防线：若仅提交了 1 个覆盖整页的大选框且开启自动拆题，后端自动按题号切分成多道独立单题任务
+    # 整页自动切分彻底下沉到异步 Worker：HTTP 主线程不再同步执行整页 OCR，避免阻塞请求线程池与争抢推理锁
     if (
         payload.auto_split_if_fullpage
         and len(effective_boxes) == 1
         and effective_boxes[0]["w"] >= 0.78
         and effective_boxes[0]["h"] >= 0.72
     ):
-        pages = paper.pages_json or []
-        page_entry = next((p for p in pages if int(p.get("page_no", 1)) == payload.page_no), None)
-        parsed = StorageBackend.parse_api_url(page_entry.get("img_url")) if page_entry else None
-        if parsed is not None:
-            try:
-                page_bytes = get_storage().read_bytes(parsed[0], parsed[1])
-                seg = auto_segment_questions(page_bytes, preprocess_options=preprocess_dict)
-                if seg["question_count"] >= 2:
-                    effective_boxes = [
-                        {
-                            "x": b["x"],
-                            "y": b["y"],
-                            "w": b["w"],
-                            "h": b["h"],
-                            "label": b.get("label"),
-                        }
-                        for b in seg["boxes"]
-                    ]
-                    auto_split_applied = True
-            except Exception:
-                # 自动切分失败时回退原选框，不影响主流程
-                pass
+        effective_boxes[0]["auto_split_pending"] = True
+        auto_split_pending = True
 
     owner_user = current_user if paper.user_id == current_user.id else (db.get(User, paper.user_id) or current_user)
     owner_tid = get_user_tenant_id(owner_user)
 
-    # 在拆题最终任务数确定后，按租户锁串行校验全局背压、单租户在途上限（503）与日配额（429）
+    # 在租户锁下串行校验全局背压、单租户在途上限（503）与日配额（429）
     created_tasks: list[OcrTask] = []
     with acquire_tenant_quota_lock(owner_tid):
         check_ocr_quota_and_queue(db, owner_user, requested_count=len(effective_boxes))
@@ -125,14 +105,15 @@ def submit_ocr_tasks(
         queue.enqueue_ocr_task(task.id)
 
     msg = (
-        f"检测到整页多题，已自动拆分为 {len(created_tasks)} 道独立单题并提交识别"
-        if auto_split_applied
+        "已提交整页异步智能拆题与识别任务，后台完成后将自动展开全部单题"
+        if auto_split_pending
         else f"已提交 {len(created_tasks)} 个异步识别任务"
     )
     return ok(
         {
             "task_ids": [t.id for t in created_tasks],
-            "auto_split_applied": auto_split_applied,
+            "auto_split_applied": False,
+            "auto_split_pending": auto_split_pending,
             "tasks": [_serialize_task(t, tenant_id=owner_tid) for t in created_tasks],
         },
         message=msg,
@@ -155,6 +136,29 @@ def get_ocr_tasks_batch(
     for task in tasks:
         assert_owner_or_admin(task.user_id, current_user)
 
+    # 若父任务已在异步 Worker 中自动裂变出子题，批轮询自动合并返回全部子题（前端零改动无缝感知）
+    expanded_ids: list[int] = []
+    seen_ids: set[int] = set()
+    initial_map = {t.id: t for t in tasks}
+    extra_child_ids: list[int] = []
+    for tid in task_ids:
+        if tid not in seen_ids:
+            expanded_ids.append(tid)
+            seen_ids.add(tid)
+        parent_obj = initial_map.get(tid)
+        if parent_obj is not None and isinstance(parent_obj.crop_box_json, dict):
+            for cid in parent_obj.crop_box_json.get("split_child_ids") or []:
+                if isinstance(cid, int) and cid > 0 and cid not in seen_ids:
+                    expanded_ids.append(cid)
+                    seen_ids.add(cid)
+                    extra_child_ids.append(cid)
+
+    if extra_child_ids:
+        child_tasks = list(db.scalars(select(OcrTask).where(OcrTask.id.in_(extra_child_ids[:50]))).all())
+        for ct in child_tasks:
+            assert_owner_or_admin(ct.user_id, current_user)
+            tasks.append(ct)
+
     owner_ids = {t.user_id for t in tasks if t.user_id != current_user.id}
     tid_map: dict[int, str] = {current_user.id: get_user_tenant_id(current_user)}
     if owner_ids:
@@ -162,7 +166,7 @@ def get_ocr_tasks_batch(
             tid_map[u.id] = get_user_tenant_id(u)
 
     task_map = {t.id: _serialize_task(t, tenant_id=tid_map.get(t.user_id, get_user_tenant_id(current_user))) for t in tasks}
-    ordered = [task_map[tid] for tid in task_ids if tid in task_map]
+    ordered = [task_map[tid] for tid in expanded_ids if tid in task_map]
     return ok({"tasks": ordered})
 
 

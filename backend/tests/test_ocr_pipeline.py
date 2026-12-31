@@ -154,7 +154,7 @@ def test_auto_segment_and_fullpage_auto_split(client: TestClient) -> None:
     assert "第 1 题" in seg_data["boxes"][0]["label"]
     assert "第 2 题" in seg_data["boxes"][1]["label"]
 
-    # 2. 即使前端仅提交 1 个全页大选框，后端也应自动拆分为 2 个独立单题 OCR 任务
+    # 2. 前端提交 1 个全页大选框时，Web 主线程零阻塞立即返回 auto_split_pending=True，由异步 Worker 后台自动拆成 2 道单题
     submit_full = client.post(
         "/api/v1/ocr/submit",
         headers=stu_headers,
@@ -167,6 +167,19 @@ def test_auto_segment_and_fullpage_auto_split(client: TestClient) -> None:
     )
     assert submit_full.status_code == 200, submit_full.text
     sub_data = submit_full.json()["data"]
-    assert sub_data["auto_split_applied"] is True
-    assert len(sub_data["task_ids"]) == 2
+    assert sub_data["auto_split_pending"] is True
+    assert len(sub_data["task_ids"]) == 1
+    parent_tid = sub_data["task_ids"][0]
+
+    # 轮询 /ocr/tasks/batch，等待后台异步 Worker 完成整页自动切分与 2 道单题识别
+    expanded_tasks = []
+    for _ in range(80):
+        batch = client.get(f"/api/v1/ocr/tasks/batch?ids={parent_tid}", headers=stu_headers)
+        assert batch.status_code == 200, batch.text
+        expanded_tasks = batch.json()["data"]["tasks"]
+        if len(expanded_tasks) == 2 and all(t["status"] == "SUCCESS" for t in expanded_tasks):
+            break
+        time.sleep(0.25)
+    assert len(expanded_tasks) == 2, f"异步 Worker 应自动展开 2 道独立单题，当前状态: {expanded_tasks}"
+    assert all(t["status"] == "SUCCESS" for t in expanded_tasks)
 

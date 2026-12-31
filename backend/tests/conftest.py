@@ -129,3 +129,13 @@ def register_and_login(
     assert resp.status_code == 200, resp.text
     token = resp.json()["data"]["access_token"]
     return {"Authorization": f"Bearer {token}"}
+
+
+def pytest_sessionfinish(session, exitstatus) -> None:
+    """测试会话结束自动清理临时上传图片与临时编码器目录，避免 .tmp_test_data 无限堆积。"""
+    import shutil
+
+    for sub in (_TEST_STORAGE_DIR, _TEST_TMP_DIR / "mock_onnx_encoder"):
+        if sub.exists():
+            shutil.rmtree(sub, ignore_errors=True)
+    _TEST_STORAGE_DIR.mkdir(parents=True, exist_ok=True)

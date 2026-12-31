@@ -793,7 +793,7 @@ local_vector_index = TfidfLocalRetriever()
 
 
 def compute_persistent_embedding(text: str, dim: int = 256) -> list[float]:
-    """基于分词与确定性符号哈希投影生成 L2 归一化固定维度语义向量（零重型模型依赖、多实例完全一致）。"""
+    """基于分词与确定性符号哈希投影生成 L2 归一化固定维度语义向量（零重型模型依赖兜底编码器）。"""
     vec = np.zeros(dim, dtype=np.float32)
     tokens = _tokenize_mixed(text)
     if not tokens:
@@ -818,6 +818,256 @@ def compute_persistent_embedding(text: str, dim: int = 256) -> list[float]:
     return [round(float(x), 6) for x in vec.tolist()]
 
 
+@lru_cache(maxsize=16)
+def _get_projection_matrix(in_dim: int, out_dim: int) -> np.ndarray:
+    """生成确定性 Johnson-Lindenstrauss 随机正交近似投影矩阵，将高维稠密句向量无状态压缩至目标表维度并保持余弦几何关系。"""
+    rng = np.random.default_rng(seed=(in_dim * 10007 + out_dim * 97) & 0xFFFFFFFF)
+    mat = rng.normal(loc=0.0, scale=1.0 / math.sqrt(out_dim), size=(in_dim, out_dim)).astype(np.float32)
+    return mat
+
+
+def _normalize_to_fixed_dim(vec: np.ndarray, dim: int) -> list[float]:
+    """将任意维度稠密浮点向量安全投影并 L2 归一化为固定长度列表（供 pgvector vector(256) HNSW 持久化检索）。"""
+    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return [0.0] * dim
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if arr.size > dim:
+        proj = _get_projection_matrix(int(arr.size), dim)
+        arr = arr @ proj
+    elif arr.size < dim:
+        padded = np.zeros(dim, dtype=np.float32)
+        padded[: arr.size] = arr
+        arr = padded
+    norm = float(np.linalg.norm(arr))
+    if norm > 1e-12:
+        arr = arr / norm
+    return [round(float(x), 6) for x in arr.tolist()]
+
+
+class BasePersistentEncoder(ABC):
+    """持久化向量编码器统一抽象：屏蔽在线稠密 Embedding、本地 ONNX 稠密模型与哈希兜底差异。"""
+
+    provider_name: str = "hash"
+    model_id: str = "hash-blake2b-256"
+
+    @abstractmethod
+    def encode(self, text: str) -> list[float]:
+        """将单条文本编码为固定长度 L2 归一化向量。"""
+
+
+class HashProjectionEncoder(BasePersistentEncoder):
+    """零外部依赖兜底编码器（仅在未配置在线 Embedding 且未放置本地 ONNX 模型时使用）。"""
+
+    def __init__(self, dim: int = 256) -> None:
+        self._dim = dim
+        self.provider_name = "hash"
+        self.model_id = f"hash-blake2b-{dim}"
+
+    def encode(self, text: str) -> list[float]:
+        return compute_persistent_embedding(text, dim=self._dim)
+
+
+class OpenAiPersistentEncoder(BasePersistentEncoder):
+    """在线 OpenAI-Compatible 稠密语义 Embedding 编码器：将真实语义向量落库 pgvector。"""
+
+    def __init__(
+        self,
+        api_base: str,
+        api_key: str,
+        model: str = "text-embedding-3-small",
+        dim: int = 256,
+        timeout_seconds: float = 12.0,
+    ) -> None:
+        self._api_base = (api_base or "https://api.openai.com/v1").rstrip("/")
+        self._api_key = api_key
+        self._model = model
+        self._dim = dim
+        self._timeout = timeout_seconds
+        self.provider_name = "openai"
+        self.model_id = f"openai:{model}"
+
+    def _request_remote_embeddings(self, texts: list[str]) -> np.ndarray:
+        from app.core.ssrf import validate_outbound_base_url
+
+        safe_base = validate_outbound_base_url(self._api_base, purpose="Embedding API base_url")
+        url = f"{safe_base}/embeddings"
+        headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
+        payload: dict[str, Any] = {"model": self._model, "input": texts}
+        with httpx.Client(timeout=self._timeout, follow_redirects=False) as client:
+            resp = client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        items = sorted(data.get("data") or [], key=lambda x: int(x.get("index", 0)))
+        if len(items) != len(texts):
+            raise ValueError("Embedding 接口返回向量条数与输入不匹配")
+        return np.asarray([item["embedding"] for item in items], dtype=np.float32)
+
+    def encode(self, text: str) -> list[float]:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return [0.0] * self._dim
+        mat = self._request_remote_embeddings([cleaned])
+        return _normalize_to_fixed_dim(mat[0], dim=self._dim)
+
+
+class OnnxLocalDenseEncoder(BasePersistentEncoder):
+    """轻量本地 ONNX 稠密中文语义编码器（零 PyTorch 依赖，支持 bge-small-zh-v1.5 等 BERT/BGE ONNX 模型）。"""
+
+    def __init__(
+        self,
+        model_dir: Any,
+        model_name: str = "bge-small-zh-v1.5",
+        dim: int = 256,
+        max_length: int = 128,
+        session: Any = None,
+    ) -> None:
+        from pathlib import Path
+
+        self._model_dir = Path(model_dir)
+        self._dim = dim
+        self._max_length = max_length
+        self.provider_name = "onnx"
+        self.model_id = f"onnx:{model_name}"
+        self._vocab = self._load_vocab(self._model_dir / "vocab.txt")
+        self._cls_id = self._vocab.get("[CLS]", 101)
+        self._sep_id = self._vocab.get("[SEP]", 102)
+        self._unk_id = self._vocab.get("[UNK]", 100)
+        self._pad_id = self._vocab.get("[PAD]", 0)
+        if session is not None:
+            self._session = session
+        else:
+            import onnxruntime as ort
+
+            onnx_path = self._model_dir / "model.onnx"
+            if not onnx_path.is_file():
+                raise FileNotFoundError(f"本地 ONNX 语义模型文件不存在: {onnx_path}")
+            self._session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        self._input_names = {inp.name for inp in self._session.get_inputs()}
+
+    @staticmethod
+    def _load_vocab(vocab_path: Any) -> dict[str, int]:
+        from pathlib import Path
+
+        p = Path(vocab_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"本地 ONNX 词表文件不存在: {p}")
+        vocab: dict[str, int] = {}
+        for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines()):
+            tok = line.strip()
+            if tok and tok not in vocab:
+                vocab[tok] = idx
+        return vocab
+
+    def _wordpiece_encode(self, text: str) -> tuple[np.ndarray, np.ndarray]:
+        """纯 Python 轻量 BERT/BGE WordPiece 分词器：中文按字切分，英文按最长前缀子词匹配。"""
+        ids: list[int] = [self._cls_id]
+        lower_text = (text or "").lower()
+        buf: list[str] = []
+
+        def _flush_ascii_word() -> None:
+            if not buf:
+                return
+            word = "".join(buf)
+            buf.clear()
+            start = 0
+            while start < len(word):
+                end = len(word)
+                matched_id: int | None = None
+                while start < end:
+                    sub = word[start:end] if start == 0 else f"##{word[start:end]}"
+                    if sub in self._vocab:
+                        matched_id = self._vocab[sub]
+                        break
+                    end -= 1
+                if matched_id is None:
+                    ids.append(self._unk_id)
+                    break
+                ids.append(matched_id)
+                start = end
+
+        for ch in lower_text:
+            if len(ids) >= self._max_length - 1:
+                break
+            if ch.isspace():
+                _flush_ascii_word()
+            elif ("\u4e00" <= ch <= "\u9fff") or (not ch.isalnum()):
+                _flush_ascii_word()
+                if len(ids) < self._max_length - 1:
+                    ids.append(self._vocab.get(ch, self._unk_id))
+            else:
+                buf.append(ch)
+        _flush_ascii_word()
+        ids = ids[: self._max_length - 1]
+        ids.append(self._sep_id)
+        input_ids = np.asarray([ids], dtype=np.int64)
+        attention_mask = np.ones_like(input_ids, dtype=np.int64)
+        return input_ids, attention_mask
+
+    def encode(self, text: str) -> list[float]:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return [0.0] * self._dim
+        input_ids, attention_mask = self._wordpiece_encode(cleaned)
+        feed: dict[str, Any] = {"input_ids": input_ids}
+        if "attention_mask" in self._input_names:
+            feed["attention_mask"] = attention_mask
+        if "token_type_ids" in self._input_names:
+            feed["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
+        outputs = self._session.run(None, feed)
+        hidden = np.asarray(outputs[0], dtype=np.float32)
+        if hidden.ndim == 3:
+            # attention_mask 加权 mean pooling（兼容 BGE / E5 / MiniLM 常规导出模型）
+            mask_f = attention_mask[:, :, None].astype(np.float32)
+            pooled = (hidden * mask_f).sum(axis=1) / np.maximum(mask_f.sum(axis=1), 1e-6)
+            vec = pooled[0]
+        elif hidden.ndim == 2:
+            vec = hidden[0]
+        else:
+            vec = hidden.reshape(-1)
+        return _normalize_to_fixed_dim(vec, dim=self._dim)
+
+
+@lru_cache(maxsize=4)
+def _build_cached_persistent_encoder(
+    provider: str,
+    api_base: str,
+    api_key: str,
+    api_model: str,
+    onnx_dir: str,
+    onnx_model_name: str,
+    dim: int,
+) -> BasePersistentEncoder:
+    from pathlib import Path
+
+    if provider in {"auto", "openai"} and api_key:
+        return OpenAiPersistentEncoder(api_base=api_base, api_key=api_key, model=api_model, dim=dim)
+    if provider in {"auto", "onnx"} and onnx_dir:
+        model_path = Path(onnx_dir)
+        if (model_path / "model.onnx").is_file() and (model_path / "vocab.txt").is_file():
+            try:
+                return OnnxLocalDenseEncoder(model_dir=model_path, model_name=onnx_model_name, dim=dim)
+            except Exception as exc:
+                logger.warning("初始化本地 ONNX 稠密语义编码器失败，将降级至哈希投影: %s", exc)
+    return HashProjectionEncoder(dim=dim)
+
+
+def get_persistent_encoder() -> BasePersistentEncoder:
+    """获取当前启用的持久化向量编码器：优先真实稠密语义模型（OpenAI / 本地 ONNX），无配置时降级特征哈希。"""
+    from app.models.question_embedding import EMBEDDING_DIM
+
+    settings = get_settings()
+    return _build_cached_persistent_encoder(
+        provider=settings.EMBEDDING_PROVIDER,
+        api_base=settings.EMBEDDING_API_BASE or settings.LLM_API_BASE,
+        api_key=settings.EMBEDDING_API_KEY or settings.LLM_API_KEY,
+        api_model=settings.EMBEDDING_MODEL,
+        onnx_dir=settings.LOCAL_EMBEDDING_ONNX_DIR,
+        onnx_model_name=settings.LOCAL_EMBEDDING_MODEL_NAME,
+        dim=EMBEDDING_DIM,
+    )
+
+
 def _format_question_embedding_text(question: WrongQuestion) -> str:
     tag_text = " ".join(t.name for t in (question.tags or []))
     return f"{question.subject} {question.stem_text} {question.answer_text} {question.note_text} {tag_text}"
@@ -829,7 +1079,17 @@ def sync_question_embedding(db: Session, question: WrongQuestion) -> None:
 
     from app.models.question_embedding import EMBEDDING_DIM, QuestionEmbedding
 
-    vec = compute_persistent_embedding(_format_question_embedding_text(question), dim=EMBEDDING_DIM)
+    encoder = get_persistent_encoder()
+    text_body = _format_question_embedding_text(question)
+    try:
+        vec = encoder.encode(text_body)
+        model_id = encoder.model_id
+    except Exception as exc:
+        logger.warning("稠密语义编码器写入失败（provider=%s），降级哈希投影写库: %s", encoder.provider_name, exc)
+        fallback = HashProjectionEncoder(dim=EMBEDDING_DIM)
+        vec = fallback.encode(text_body)
+        model_id = fallback.model_id
+
     row = db.get(QuestionEmbedding, question.id)
     if row is None:
         row = QuestionEmbedding(
@@ -837,12 +1097,14 @@ def sync_question_embedding(db: Session, question: WrongQuestion) -> None:
             user_id=question.user_id,
             subject=question.subject,
             dim=EMBEDDING_DIM,
+            embedding_model=model_id,
         )
         row.set_vector(vec)
         db.add(row)
     else:
         row.user_id = question.user_id
         row.subject = question.subject
+        row.embedding_model = model_id
         row.set_vector(vec)
     db.flush()
 
@@ -884,17 +1146,22 @@ class PgVectorPersistentRetriever(BaseVectorRetriever):
         return self._fallback.search_knowledge_rules(query=query, subject=subject, top_k=top_k)
 
     def _backfill_missing_embeddings(self, db: Session, user_id: int, subject: str | None) -> None:
+        from sqlalchemy import or_
         from sqlalchemy.exc import IntegrityError
 
         from app.models.question_embedding import QuestionEmbedding
 
+        target_model = get_persistent_encoder().model_id
         stmt = (
             select(WrongQuestion)
             .outerjoin(QuestionEmbedding, QuestionEmbedding.question_id == WrongQuestion.id)
             .where(
                 WrongQuestion.user_id == user_id,
                 WrongQuestion.deleted_at.is_(None),
-                QuestionEmbedding.question_id.is_(None),
+                or_(
+                    QuestionEmbedding.question_id.is_(None),
+                    QuestionEmbedding.embedding_model != target_model,
+                ),
             )
         )
         if subject:
@@ -951,7 +1218,21 @@ class PgVectorPersistentRetriever(BaseVectorRetriever):
             else []
         )
         search_query = " ".join(semantic_tokens) if semantic_tokens else query
-        q_vec_list = compute_persistent_embedding(search_query, dim=EMBEDDING_DIM)
+
+        encoder = get_persistent_encoder()
+        try:
+            q_vec_list = encoder.encode(search_query)
+        except Exception as exc:
+            logger.warning("持久化查询编码失败（provider=%s），降级 TF-IDF 检索: %s", encoder.provider_name, exc)
+            return self._fallback.search_user_questions(
+                db=db,
+                user_id=user_id,
+                query=query,
+                subject=subject,
+                exclude_question_id=exclude_question_id,
+                top_k=top_k,
+                enable_intent_routing=enable_intent_routing,
+            )
         q_vec = np.asarray(q_vec_list, dtype=np.float32)
 
         owner = db.get(User, user_id)
@@ -1035,8 +1316,11 @@ class PgVectorPersistentRetriever(BaseVectorRetriever):
         with self._lock:
             avg_ms = round(self._total_latency_ms / self._total_queries, 3) if self._total_queries > 0 else 0.0
             kb_stats = self._fallback.stats()
+            encoder = get_persistent_encoder()
             return {
                 "engine": "pgvector_persistent",
+                "embedding_provider": encoder.provider_name,
+                "embedding_model": encoder.model_id,
                 "indexed_kb_docs": kb_stats["indexed_kb_docs"],
                 "vector_dim": 256,
                 "total_queries": self._total_queries,
@@ -1059,7 +1343,7 @@ def _build_cached_retriever(backend: str, api_base: str, api_key: str, model: st
 
 
 def get_retriever() -> BaseVectorRetriever:
-    """检索策略工厂：按当前有效配置自动返回本地 TF-IDF 或在线稠密语义 Embedding 检索器。"""
+    """检索策略工厂：按当前有效配置自动返回本地 TF-IDF、持久化 pgvector 或在线稠密语义 Embedding 检索器。"""
     settings = get_settings()
     return _build_cached_retriever(
         settings.RETRIEVER_BACKEND,
@@ -1078,6 +1362,7 @@ def _invalidate_all_retrievers() -> None:
     except Exception:
         pass
     _build_cached_retriever.cache_clear()
+    _build_cached_persistent_encoder.cache_clear()
 
 
 register_rules_reload_hook(_invalidate_all_retrievers)

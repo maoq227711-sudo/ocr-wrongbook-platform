@@ -12,6 +12,7 @@ from app.core.time_utils import utcnow_naive
 from app.infra.database import Base
 
 EMBEDDING_DIM = 256
+DEFAULT_HASH_EMBEDDING_MODEL = "hash-blake2b-256"
 
 
 class QuestionEmbedding(Base):
@@ -28,6 +29,9 @@ class QuestionEmbedding(Base):
     user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     subject: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     dim: Mapped[int] = mapped_column(Integer, nullable=False, default=EMBEDDING_DIM)
+    embedding_model: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_HASH_EMBEDDING_MODEL, server_default=DEFAULT_HASH_EMBEDDING_MODEL
+    )
     embedding_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow_naive, onupdate=utcnow_naive

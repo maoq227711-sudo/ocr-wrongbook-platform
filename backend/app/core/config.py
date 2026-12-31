@@ -87,9 +87,12 @@ class Settings(BaseSettings):
 
     # 可插拔向量检索后端（tfidf 本地默认 | pgvector 持久化向量索引 | openai_embedding 可选在线稠密语义向量）
     RETRIEVER_BACKEND: Literal["tfidf", "openai_embedding", "pgvector"] = "tfidf"
+    EMBEDDING_PROVIDER: Literal["auto", "openai", "onnx", "hash"] = "auto"
     EMBEDDING_API_BASE: str = ""
     EMBEDDING_API_KEY: str = ""
     EMBEDDING_MODEL: str = "text-embedding-3-small"
+    LOCAL_EMBEDDING_ONNX_DIR: str = ""
+    LOCAL_EMBEDDING_MODEL_NAME: str = "bge-small-zh-v1.5"
 
     # 可选企业级 OIDC / SSO 单点登录配置（默认关闭，按需启用）
     OIDC_ENABLED: bool = False
