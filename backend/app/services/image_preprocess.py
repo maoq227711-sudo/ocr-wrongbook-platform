@@ -1,4 +1,4 @@
-"""OpenCV 试卷图像预处理流水线：归一化裁剪、HSV 去红笔批注、LAB 光照去阴影与倾斜纠偏。"""
+"""OpenCV 试卷图像预处理流水线：归一化裁剪、HSV 去红笔批注、LAB 光照去阴影、倾斜纠偏与自适应纸底安全留白。"""
 
 import time
 from typing import Any
@@ -168,12 +168,39 @@ def deskew_image(img_bgr: np.ndarray, max_angle: float = 15.0) -> np.ndarray:
     )
 
 
+def add_safe_border_padding(img_bgr: np.ndarray, min_pad: int = 24, max_pad: int = 48) -> np.ndarray:
+    """按四边外缘像素中值估计纸底底色并补充自适应安全留白，兼容 2D 灰度图与 3D 彩色图，避免 DBNet 卷积边界截断漏检。"""
+    if img_bgr is None or img_bgr.size == 0:
+        return img_bgr
+    h, w = img_bgr.shape[:2]
+    pad = max(min_pad, min(max_pad, int(round(min(h, w) * 0.12))))
+    if img_bgr.ndim == 2:
+        border_pixels = np.concatenate([img_bgr[0, :], img_bgr[-1, :], img_bgr[:, 0], img_bgr[:, -1]], axis=0)
+        bg_val: int | list[int] = int(np.median(border_pixels))
+    else:
+        border_pixels = np.concatenate(
+            [img_bgr[0, :, :], img_bgr[-1, :, :], img_bgr[:, 0, :], img_bgr[:, -1, :]],
+            axis=0,
+        )
+        bg_val = np.median(border_pixels, axis=0).astype(np.uint8).tolist()
+    return cv2.copyMakeBorder(
+        img_bgr,
+        pad,
+        pad,
+        pad,
+        pad,
+        cv2.BORDER_CONSTANT,
+        value=bg_val,
+    )
+
+
 def preprocess_image(img_bgr: np.ndarray, options: dict[str, Any] | None = None) -> tuple[np.ndarray, int]:
     """按可插拔开关顺序执行预处理流水线，并返回 (处理后图像, 耗时毫秒)。"""
     opts = options or {}
     enable_remove_red = bool(opts.get("remove_red", True))
     enable_deshadow = bool(opts.get("deshadow", True))
     enable_deskew = bool(opts.get("deskew", True))
+    enable_pad_border = bool(opts.get("pad_border", True))
     max_side = int(opts.get("max_side", 1600))
 
     start = time.perf_counter()
@@ -185,6 +212,8 @@ def preprocess_image(img_bgr: np.ndarray, options: dict[str, Any] | None = None)
         processed = remove_shadow_and_enhance(processed)
     if enable_deskew:
         processed = deskew_image(processed)
+    if enable_pad_border:
+        processed = add_safe_border_padding(processed)
 
     elapsed_ms = int(round((time.perf_counter() - start) * 1000))
     return processed, elapsed_ms

@@ -28,6 +28,7 @@ backend/tests/.tmp_test_data/
 *.db-journal
 *.db-wal
 benchmarks/results/
+benchmarks/real_mobile_dataset/
 
 # IDE & 系统文件
 .vscode/

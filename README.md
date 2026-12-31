@@ -7,8 +7,8 @@
 > 2. **企业级多租户闭环、纵深安全基线、全栈可观测性与持久化向量检索**：
 >    - **纵深安全与多租户闭环**：统一跨租户读权限守卫（阻断教师跨租户导出 IDOR）、公共 SSRF 出站校验器（拒绝私网 IPv4/IPv6、DNS 重绑定、内网容器名、生产 `localhost` 与跨网段重定向）、禁止公开注册私建租户 + 租户级教师邀请码、OCR 日配额（429）与单租户在途并发上限（503）真拦截、按租户精准缓存失效、PostgreSQL 严格 **Fail-Closed RLS**（`FORCE ROW LEVEL SECURITY` + `WITH CHECK` + 非 `SUPERUSER` 角色 `ocr_app`）、租户级 `KnowledgeTag` 隔离（平台只读模板 vs 租户自定义标签）；
 >    - **认证与传输加固**：**前端 Access Token 纯内存保存（`localStorage` 零落盘）+ 刷新走 HttpOnly Refresh Cookie 静默换票 + 单次轮换重放吊销令牌族 + 密码找回（SHA-256 单次令牌）+ 标准 OIDC/PKCE SSO 单点登录**、生产环境演示一键登录开关隔离、Nginx CSP/Permissions-Policy 与 HTTPS/HSTS 生产模板、数据库迁移拆离至独立 `migrate` 容器消除多副本竞态；
->    - **运营治理与可观测性**：管理员后台（`/api/v1/admin` + `/admin` 租户配额/用户管控/不可篡改 `audit_logs` 审计日志）、错题软删除回收站（支持恢复与永久物理删除）、官方 `prometheus_client` 多进程指标聚合（`PROMETHEUS_MULTIPROC_DIR`）与 `ContextVar` 自动注入 `request_id` 的结构化 JSON 日志；
->    - **持久化检索与质量门禁**：可插拔向量检索（本地 TF-IDF L2 / PostgreSQL `pgvector` HNSW 持久化向量索引 / OpenAI-Compatible Embedding）、`React.lazy` 路由级懒加载（首屏主包缩减 59.5%）、`requirements.lock` 精确锁依赖、GitHub Actions 全栈覆盖率与安全门禁（SAST 0 漏洞 + Bandit 0 高中危 + ESLint 0 errors + **96 项后端 pytest（覆盖率 >80%）+ 17 项前端 Vitest 单测与组件测试 + Playwright 核心链路 E2E**）。
+>    - **运营治理与高可靠异步队列**：管理员后台（`/api/v1/admin` + `/admin` 租户配额/用户管控/不可篡改 `audit_logs` 审计日志，全部采用 `GROUP BY` 批量聚合零 N+1 查询）、错题软删除回收站（支持恢复与永久物理删除）、**整页自动切分异步下沉 Worker（Web 主线程零阻塞 + `/tasks/batch` 自动展开裂变子题）、瞬时 I/O 故障分级重试（Celery `self.retry` + 进程内退避重试）与僵死 `PROCESSING` 任务回收（`POST /api/v1/admin/ocr/reclaim-stale`）**、官方 `prometheus_client` 多进程指标聚合（`PROMETHEUS_MULTIPROC_DIR`）与 `ContextVar` 自动注入 `request_id` 的结构化 JSON 日志；
+>    - **持久化稠密语义检索与 5-Job CI 真实容器门禁**：可插拔向量检索（本地 TF-IDF L2 / PostgreSQL `pgvector` HNSW 持久化向量索引，支持 **OpenAI-Compatible 稠密 Embedding API + 零 PyTorch 本地 ONNX `bge-small-zh` 稠密编码器 + `embedding_model` 版本漂移自动增量重算 + 哈希降级**）、`React.lazy` 路由级懒加载（首屏主包缩减 59.5%）、`requirements.lock` 精确锁依赖、GitHub Actions **5-Job 真实生产栈门禁**（SAST 0 漏洞 + Bandit 0 高中危 + ESLint 0 errors + **103 项后端 pytest（覆盖率 >80%）+ 真实 `pgvector:pg16` & `redis:7` 容器集成测试（9 表 Fail-Closed RLS / `pgvector <=>` 同义词检索 / Redis Lua 限流与租户失效）+ 17 项前端 Vitest 单测组件测试 + 全链路 Playwright 浏览器 E2E 阻断门禁**）。
 > 3. **架构技术决策记录（ADR）**：详见 [docs/adr/README.md](./docs/adr/README.md)（含双模式架构、本地轻量向量 RAG、MCP 双模与防越权、LangChain Agent 记忆与评测、Context Window 预算与复习 Workflow、多模态原题卡片与双模工作台、零前置卡片直出与四层联动硬删除 **7 篇标准 ADR 文档**）。
 
 ---
@@ -89,25 +89,46 @@ sequenceDiagram
 | **前端工作台** | React 18（`React.lazy` 路由级懒加载分包）、Vite 6、TypeScript 5、Ant Design 5、Tailwind CSS 3、Konva (`react-konva`)、KaTeX、ECharts 5、Zustand（纯内存 Access Token + 刷新静默换票）、Axios 401 单飞续期拦截器、ESLint v9 + Vitest/Testing Library 组件测试 + Playwright E2E |
 | **后端与高并发** | Python 3.12+/3.13、FastAPI（含 `/api/v1/admin` 运营后台、密码找回与 OIDC/SSO）、SQLAlchemy 2.0、Alembic（独立 `migrate` 容器）、Cache-Aside 租户隔离缓存、双模式原子滑动窗口限流、官方 `prometheus_client` 多进程指标、结构化 JSON 日志（`request_id`）、标准 MCP Server、LangChain Agent 子包 |
 | **安全防御** | 统一出站 SSRF 防护校验器（私网/IPv6/DNS/重定向全拦截）、PyJWT（纯内存 Access + HttpOnly Refresh 轮换 + 重放吊销）、密码找回与 OIDC/PKCE SSO、租户级教师邀请码与禁公开建租户、PostgreSQL Fail-Closed `FORCE RLS` + 非 Superuser `ocr_app`、Nginx CSP/HSTS/TLS、SAST + Bandit + 依赖锁文件与 CVE 审计 |
-| **轻量 OCR 与 AI** | OpenCV（去红批/去阴影/纠偏/自动切题）、RapidOCR ONNX（13.07 MB）、SHA-256 指纹缓存（返回真实预处理图）、pypdfium2、三模可插拔向量检索（本地 TF-IDF L2 / PostgreSQL `pgvector` HNSW 持久化 / 在线 Embedding API）、8 学科 113 类 JSON 外置规则资产 + 多模态看图解题与 SSE 追问 |
+| **轻量 OCR 与 AI** | OpenCV（去红批/去阴影/纠偏/自适应纸底安全留白/异步整页自动切题）、RapidOCR ONNX（13.07 MB，针对单题裁剪高宽高比适配 `DBNet max/960` 消除漏检）、SHA-256 指纹缓存（返回真实预处理图）、pypdfium2、三模可插拔向量检索（本地 TF-IDF L2 / PostgreSQL `pgvector` HNSW 稠密语义持久化：OpenAI Embedding API + 本地 ONNX `bge-small-zh`）、8 学科 113 类 JSON 外置规则资产 + 多模态看图解题与 SSE 追问 |
 | **业务核心算法** | jieba + scikit-learn TF-IDF 余弦相似度查重与举一反三推荐、艾宾浩斯遗忘曲线调度、ReportLab 中文 PDF + python-docx |
 | **部署与运维** | 单端口全栈托管 + Windows 桌面快捷方式（`scripts/launch-app.ps1`）、Docker Compose 生产级编排（PostgreSQL `pgvector` / Redis / MinIO / 独立 `migrate` / Backend+Worker / Nginx） |
 
 ---
 
-## 四、实测轻量 OCR 性能与消融对比数据（纯 CPU）
+## 四、实测轻量 OCR 性能与双数据集消融对比数据（纯 CPU）
 
-> 测试环境：Windows 10、纯 CPU（无独立 GPU）；评测脚本：[benchmarks/run_benchmark.py](./benchmarks/run_benchmark.py)（覆盖清晰印刷、台灯阴影、斜拍倾斜、红笔批改、中英混排、纸张折痕、双栏排版、手写涂改干扰、暗光噪点、复杂公式 **10 类场景共 50 张评测样张**，并支持 `--dataset-dir` 一键接入外部真实手机拍摄样张）。
+> 测试环境：Windows 10、纯 CPU（无独立 GPU）。除 50 张标准合成全场景集外，针对真实手机拍照框选窄条单题暴露的 **DBNet 卷积边界截断漏检** 与 **`limit_type='min'` 过度放大高宽高比单题导致的长行漏检与延迟飙升** 两大痛点，引入了 **自适应纸底安全留白（`add_safe_border_padding`）** 与 **单题裁剪 DBNet 检测适配（`limit_type='max', limit_side_len=960, box_thresh=0.35, thresh=0.25`）**，在合成集与真实手机实拍集上均实现大幅降错与提速。
 
-| 评测方案（50 样张全场景） | ONNX 模型体积 | 平均预处理耗时 | 平均推理耗时 | 进程峰值内存 | 10 场景平均 CER | 相对降错收益 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **方案 A：RapidOCR 默认裸跑** | 13.07 MB | 0.0 ms | 1325.9 ms | 317.4 MB | 6.97% | 基线 |
-| **方案 B：OpenCV 预处理 + RapidOCR** | **13.07 MB** | **80.8 ms** | **1322.8 ms** | **335.0 MB** | **4.09%** | **CER 相对下降 41.3%** |
+### 1. 标准合成 10 场景全覆盖基准（50 张样张 · [benchmarks/run_benchmark.py](./benchmarks/run_benchmark.py)）
+
+| 评测方案（50 样张全场景） | ONNX 模型体积 | 平均预处理耗时 | 平均推理耗时 | 端到端耗时 | 进程峰值内存 | 10 场景平均 CER | 相对基线收益 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **方案 A：RapidOCR 默认裸跑** | 13.07 MB | 0.0 ms | 1242.5 ms | 1290.9 ms | 267.8 MB | 6.97% | 基线 |
+| **方案 B：OpenCV 预处理 + 单题检测适配** | **13.07 MB** | **76.5 ms** | **1015.8 ms** | **1143.9 ms** | **273.7 MB** | **3.89%** | **CER 相对下降 44.2%，端到端提速 11.4%** |
+
+### 2. 真实手机拍摄试卷 5 大复杂干扰场景逐级消融（34 页实拍精选 30 题 · [benchmarks/run_real_mobile_benchmark.py](./benchmarks/run_real_mobile_benchmark.py)）
+
+> 覆盖 408 数据结构曲面红勾批改（10 题）、高中物理剪贴荧光与背面透字（6 题）、线代纸质题册密集圈画（6 题）、概率论双栏手写大水印（4 题）、高数横格纸密集手写笔记（4 题）。真实原图遵循版权/隐私合规仅存于本地 `.gitignore` 目录，仓库公开脱敏统计汇总（[docs/benchmarks/real_mobile_summary.json](./docs/benchmarks/real_mobile_summary.json)）与 200 DPI 对比图（[docs/benchmarks/real_mobile_comparison.png](./docs/benchmarks/real_mobile_comparison.png)）。
+
+![真实手机拍摄 30 题 5 大干扰场景消融对比](./docs/benchmarks/real_mobile_comparison.png)
+
+| 逐级消融方案（30 题真实手机实拍） | 平均预处理 | 平均 OCR 推理 | 端到端耗时 | 印刷实拍 22 题 CER | 纯手写 8 题 CER | 全部 30 题 CER | 相对基线收益 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **方案 A：RapidOCR 官方默认裸跑** | 0.0 ms | 1505.9 ms | 1530.2 ms | 35.16% | 51.32% | 39.47% | 基线 |
+| **方案 B1：仅 HSV 去红批** | 7.7 ms | 1090.4 ms | 1122.8 ms | 34.46% | 51.60% | 39.03% | 提速 26.6% |
+| **方案 B2：去红批 + 去阴影 + 纠偏** | 23.9 ms | 1292.4 ms | 1343.1 ms | 31.99% | 43.33% | 35.02% | 全集降错 11.3% |
+| **方案 B：完整优化（+纸底留白 + 单题 DBNet 适配）** | **22.5 ms** | **1011.9 ms** | **1061.8 ms** | **20.14%** | **39.39%** | **25.27%** | **全集降错 36.0% / 印刷降错 42.7% / 提速 30.6%** |
+
+- **分场景实测收益**：线代密集圈画 `37.56% → 11.75%`（**-68.7%**）、408 曲面红批 `31.61% → 21.18%`（**-33.0%**）、物理剪贴透字阴影 `38.69% → 26.80%`（**-30.7%**）、手写水印遮挡 `16.77% → 16.41%`、横格密集手写笔记 `85.88% → 62.37%`（**-27.4%**；量化了纯文本轻量模型在自由手写公式上的边界，直接支撑系统引入「多模态原图看图解题 + 人机协同 LaTeX 校对台」的架构决策）。
 
 复现实验与生成 200 DPI 对比柱状图（输出至 `benchmarks/results/`）：
 
 ```powershell
+# 标准 50 样张合成全场景对比实验
 backend\.venv\Scripts\python.exe benchmarks\run_benchmark.py
+
+# 外部真实手机拍摄样本逐级消融实验（本地提供 benchmarks/real_mobile_dataset/ground_truth.json）
+backend\.venv\Scripts\python.exe benchmarks\run_real_mobile_benchmark.py
 ```
 
 ### 高并发压测与缓存加速实测数据（20 并发 × 200 请求 · HTTP Keep-Alive）
@@ -171,8 +192,11 @@ backend\.venv\Scripts\python.exe backend\scripts\mcp_client_demo.py
 # 1. 运行 LangChain 多轮记忆与工具调用端到端演示
 backend\.venv\Scripts\python.exe backend\scripts\langchain_agent_demo.py
 
-# 2. 运行 36 用例 Agent 自动化评测（覆盖多轮/多学科/边界/Prompt注入与跨租户越权探测，工具/参数/记忆/溯源/零泄露全部 100%，P95 ~15 ms）
+# 2. 运行 36 用例 Agent 自动化评测（离线确定性路由：工具/参数/记忆/溯源/跨租户零泄露全部 100%，P95 ~14 ms）
 backend\.venv\Scripts\python.exe benchmarks\eval_agent.py
+
+# 3. 可选：使用任意 OpenAI 兼容 API Key 运行在线 LLM Tool-Calling 对比评测（统计工具准确率、引用幻觉率、Token 消耗与估算成本）
+backend\.venv\Scripts\python.exe benchmarks\eval_agent.py --mode compare --api-base https://api.openai.com/v1 --model gpt-4o-mini --api-key $env:OPENAI_API_KEY
 ```
 
 ---
@@ -180,18 +204,21 @@ backend\.venv\Scripts\python.exe benchmarks\eval_agent.py
 ## 六、自动化测试验证
 
 ```powershell
-# 1. 运行后端全量自动化测试与覆盖率门禁（96 项测试，含 P0 安全与多租户闭环、P1 治理与可观测性、P2 pgvector/找回密码/OIDC 回归）
+# 1. 运行后端全量自动化测试与覆盖率门禁（103 项离线回归 + 3 项真实 PG/Redis 容器集成测试，覆盖率 >80%）
 cd backend
 .\.venv\Scripts\python.exe -m pytest --cov=app --cov-fail-under=70 -v
 
-# 2. 运行 SAST 静态安全扫描门禁（0 高危/0 中危）
+# 2. 可选：连接真实 PostgreSQL (pgvector) + Redis 跑生产栈集成测试（GitHub Actions CI 自动容器化执行）
+$env:RUN_PG_REDIS_INTEGRATION="1"; .\.venv\Scripts\python.exe -m pytest tests\test_pg_redis_integration.py -v
+
+# 3. 运行 SAST 静态安全扫描门禁（0 高危/0 中危）
 cd ..
 backend\.venv\Scripts\python.exe scripts\security_scan.py
 
-# 3. 运行高并发与缓存加速实测压测（需先启动 8000 端口服务）
+# 4. 运行高并发与缓存加速实测压测（需先启动 8000 端口服务）
 backend\.venv\Scripts\python.exe benchmarks\load_test.py
 
-# 4. 运行前端单测/组件测试、ESLint、生产构建与 Playwright E2E 冒烟
+# 5. 运行前端单测/组件测试、ESLint、生产构建与全链路 Playwright E2E
 cd frontend
 npm.cmd run test:coverage
 npm.cmd run lint

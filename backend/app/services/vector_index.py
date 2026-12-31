@@ -1053,14 +1053,27 @@ def _build_cached_persistent_encoder(
 
 
 def get_persistent_encoder() -> BasePersistentEncoder:
-    """获取当前启用的持久化向量编码器：优先真实稠密语义模型（OpenAI / 本地 ONNX），无配置时降级特征哈希。"""
+    """获取当前启用的持久化向量编码器：避免在 auto 模式下隐式复用对话模型 LLM_API_KEY 触发外网阻塞。"""
     from app.models.question_embedding import EMBEDDING_DIM
 
     settings = get_settings()
+    raw_provider = (settings.EMBEDDING_PROVIDER or "auto").strip().lower()
+    # 当仅启用本地 TF-IDF 检索且未显式指定外部编码器时，直接走零网络哈希编码，绝不在保存错题时阻塞外网请求
+    if raw_provider == "auto" and (settings.RETRIEVER_BACKEND or "tfidf").strip().lower() == "tfidf":
+        effective_api_key = ""
+        effective_api_base = ""
+    elif raw_provider == "openai":
+        effective_api_key = settings.EMBEDDING_API_KEY or settings.LLM_API_KEY
+        effective_api_base = settings.EMBEDDING_API_BASE or settings.LLM_API_BASE
+    else:
+        # auto 模式仅采信显式配置的 EMBEDDING_API_KEY，绝不拿纯聊天模型 LLM_API_KEY 盲打 /embeddings
+        effective_api_key = settings.EMBEDDING_API_KEY
+        effective_api_base = settings.EMBEDDING_API_BASE or settings.LLM_API_BASE
+
     return _build_cached_persistent_encoder(
-        provider=settings.EMBEDDING_PROVIDER,
-        api_base=settings.EMBEDDING_API_BASE or settings.LLM_API_BASE,
-        api_key=settings.EMBEDDING_API_KEY or settings.LLM_API_KEY,
+        provider=raw_provider,
+        api_base=effective_api_base,
+        api_key=effective_api_key,
         api_model=settings.EMBEDDING_MODEL,
         onnx_dir=settings.LOCAL_EMBEDDING_ONNX_DIR,
         onnx_model_name=settings.LOCAL_EMBEDDING_MODEL_NAME,
@@ -1073,18 +1086,20 @@ def _format_question_embedding_text(question: WrongQuestion) -> str:
     return f"{question.subject} {question.stem_text} {question.answer_text} {question.note_text} {tag_text}"
 
 
-def sync_question_embedding(db: Session, question: WrongQuestion) -> None:
-    """将单道错题语义向量同步写入持久化 question_embeddings 表（PG 自动双写原生 pgvector 列）。"""
+def sync_question_embedding(db: Session, question: WrongQuestion) -> bool:
+    """将单道错题语义向量同步写入持久化 question_embeddings 表；返回 True 表示使用目标编码器，False 表示降级哈希。"""
     from sqlalchemy import text as sa_text
 
     from app.models.question_embedding import EMBEDDING_DIM, QuestionEmbedding
 
     encoder = get_persistent_encoder()
     text_body = _format_question_embedding_text(question)
+    used_primary = True
     try:
         vec = encoder.encode(text_body)
         model_id = encoder.model_id
     except Exception as exc:
+        used_primary = False
         logger.warning("稠密语义编码器写入失败（provider=%s），降级哈希投影写库: %s", encoder.provider_name, exc)
         fallback = HashProjectionEncoder(dim=EMBEDDING_DIM)
         vec = fallback.encode(text_body)
@@ -1120,6 +1135,7 @@ def sync_question_embedding(db: Session, question: WrongQuestion) -> None:
                 )
         except Exception as exc:
             logger.warning("同步 PostgreSQL pgvector 列失败（已保留 JSON 向量）: %s", exc)
+    return used_primary
 
 
 class PgVectorPersistentRetriever(BaseVectorRetriever):
@@ -1172,7 +1188,11 @@ class PgVectorPersistentRetriever(BaseVectorRetriever):
         for q in missing:
             try:
                 with db.begin_nested():
-                    sync_question_embedding(db, q)
+                    used_primary = sync_question_embedding(db, q)
+                if not used_primary:
+                    # 外部稠密编码器不可用时立即中止本轮剩余回填，避免 N 道错题串行打超时引发风暴
+                    logger.warning("外部编码器本轮不可用，提前中止剩余 %s 条错题回填以避免阻塞", len(missing))
+                    break
             except IntegrityError:
                 # 并发首次检索同一用户时若已被其他请求回填，幂等忽略主键冲突
                 continue
@@ -1241,15 +1261,22 @@ class PgVectorPersistentRetriever(BaseVectorRetriever):
         bind = db.get_bind()
         ranked: list[dict[str, Any]] = []
 
+        target_model_id = encoder.model_id
         if bind is not None and bind.dialect.name == "postgresql":
             vec_literal = "[" + ",".join(f"{x:.6f}" for x in q_vec_list) + "]"
             sql_parts = [
                 "SELECT qe.question_id, 1.0 - (qe.embedding_vec <=> CAST(:qvec AS vector)) AS sim "
                 "FROM question_embeddings qe "
                 "JOIN wrong_questions wq ON wq.id = qe.question_id "
-                "WHERE qe.user_id = :uid AND wq.deleted_at IS NULL AND qe.embedding_vec IS NOT NULL"
+                "WHERE qe.user_id = :uid AND wq.deleted_at IS NULL "
+                "AND qe.embedding_vec IS NOT NULL AND qe.embedding_model = :emodel"
             ]
-            params: dict[str, Any] = {"qvec": vec_literal, "uid": user_id, "lim": max(top_k * 3, 10)}
+            params: dict[str, Any] = {
+                "qvec": vec_literal,
+                "uid": user_id,
+                "emodel": target_model_id,
+                "lim": max(top_k * 3, 10),
+            }
             if subject:
                 aliases = list(get_subject_aliases(subject))
                 sql_parts.append("AND qe.subject = ANY(:subjs)")
@@ -1278,6 +1305,7 @@ class PgVectorPersistentRetriever(BaseVectorRetriever):
                 .join(WrongQuestion, WrongQuestion.id == QuestionEmbedding.question_id)
                 .where(
                     QuestionEmbedding.user_id == user_id,
+                    QuestionEmbedding.embedding_model == target_model_id,
                     WrongQuestion.deleted_at.is_(None),
                 )
             )
@@ -1304,6 +1332,17 @@ class PgVectorPersistentRetriever(BaseVectorRetriever):
                         s_val = max(0.0, min(0.9999, float(raw_s)))
                         if s_val >= 0.05:
                             ranked.append(_build_question_hit(q_obj, round(s_val, 4), tenant_id=owner_tid))
+
+        if not ranked:
+            return self._fallback.search_user_questions(
+                db=db,
+                user_id=user_id,
+                query=query,
+                subject=subject,
+                exclude_question_id=exclude_question_id,
+                top_k=top_k,
+                enable_intent_routing=enable_intent_routing,
+            )
 
         ranked.sort(key=lambda x: x["score"], reverse=True)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)

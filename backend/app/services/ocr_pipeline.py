@@ -42,23 +42,69 @@ class OcrPipelineResult:
     latency_ms: int
 
 
-def get_ocr_engine() -> Any:
-    """线程安全懒加载 RapidOCR 单例，避免重复加载 ONNX 模型造成内存抖动。"""
+# 单题裁剪高宽高比场景下的 DBNet 检测适配参数（消除 limit_type='min' 过度放大导致的漏检与高延迟）
+_DET_PROFILES: dict[str, dict[str, Any]] = {
+    "default": {
+        "limit_type": "min",
+        "limit_side_len": 736,
+        "box_thresh": 0.5,
+        "thresh": 0.3,
+    },
+    "tuned": {
+        "limit_type": "max",
+        "limit_side_len": 960,
+        "box_thresh": 0.35,
+        "thresh": 0.25,
+    },
+}
+
+
+def _apply_det_profile(engine: Any, det_profile: str = "tuned") -> None:
+    """原地切换 RapidOCR 检测器超参，复用单一 ONNX 实例避免额外内存占用。"""
+    cfg = _DET_PROFILES.get(det_profile, _DET_PROFILES["tuned"])
+    detector = getattr(engine, "text_detector", None)
+    if detector is None:
+        return
+    preprocess_ops = getattr(detector, "preprocess_op", None)
+    if isinstance(preprocess_ops, (list, tuple)) and preprocess_ops:
+        resize_op = preprocess_ops[0]
+        if hasattr(resize_op, "limit_type"):
+            resize_op.limit_type = cfg["limit_type"]
+        if hasattr(resize_op, "limit_side_len"):
+            resize_op.limit_side_len = cfg["limit_side_len"]
+    post_op = getattr(detector, "postprocess_op", None)
+    if post_op is not None:
+        if hasattr(post_op, "box_thresh"):
+            post_op.box_thresh = cfg["box_thresh"]
+        if hasattr(post_op, "thresh"):
+            post_op.thresh = cfg["thresh"]
+
+
+def get_ocr_engine(det_profile: str = "tuned") -> Any:
+    """线程安全懒加载 RapidOCR 单例（不抢占 _INFER_LOCK，避免持锁调用引发死锁）。"""
     global _OCR_ENGINE
-    if _OCR_ENGINE is not None:
-        return _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        with _ENGINE_LOCK:
+            if _OCR_ENGINE is None:
+                from rapidocr_onnxruntime import RapidOCR
 
-    with _ENGINE_LOCK:
-        if _OCR_ENGINE is None:
-            from rapidocr_onnxruntime import RapidOCR
-
-            settings = get_settings()
-            threads = max(1, int(settings.OCR_INTRA_OP_THREADS))
-            try:
-                _OCR_ENGINE = RapidOCR(intra_op_num_threads=threads)
-            except TypeError:
-                _OCR_ENGINE = RapidOCR()
+                settings = get_settings()
+                threads = max(1, int(settings.OCR_INTRA_OP_THREADS))
+                try:
+                    _OCR_ENGINE = RapidOCR(intra_op_num_threads=threads)
+                except TypeError:
+                    _OCR_ENGINE = RapidOCR()
+                _apply_det_profile(_OCR_ENGINE, det_profile)
     return _OCR_ENGINE
+
+
+def infer_ocr_raw(img_bgr: np.ndarray, det_profile: str = "tuned") -> Any:
+    """在单次 _INFER_LOCK 互斥锁内原子完成检测参数切换与 RapidOCR 推理，消除多线程竞态。"""
+    engine = get_ocr_engine(det_profile)
+    with _INFER_LOCK:
+        _apply_det_profile(engine, det_profile)
+        raw_items, _elapse = engine(img_bgr)
+    return raw_items
 
 
 def _join_line_segments(segments: list[str]) -> str:
@@ -216,11 +262,17 @@ def run_ocr_on_bytes(
     cropped_png = encode_image_png(cropped_bgr)
 
     # 内容指纹（SHA-256）去重缓存：相同裁剪图 + 相同预处理参数直接毫秒级复用推理结果
+    raw_opts = preprocess_options or {}
+    det_profile = str(raw_opts.get("det_profile") or "tuned")
+    if det_profile not in _DET_PROFILES:
+        det_profile = "tuned"
     norm_opts = {
-        "remove_red": bool((preprocess_options or {}).get("remove_red", True)),
-        "deshadow": bool((preprocess_options or {}).get("deshadow", True)),
-        "deskew": bool((preprocess_options or {}).get("deskew", True)),
-        "max_side": int((preprocess_options or {}).get("max_side", 1600)),
+        "remove_red": bool(raw_opts.get("remove_red", True)),
+        "deshadow": bool(raw_opts.get("deshadow", True)),
+        "deskew": bool(raw_opts.get("deskew", True)),
+        "pad_border": bool(raw_opts.get("pad_border", True)),
+        "det_profile": det_profile,
+        "max_side": int(raw_opts.get("max_side", 1600)),
         "enable_formula": bool(enable_formula),
     }
     fp_hash = hashlib.sha256(
@@ -251,10 +303,7 @@ def run_ocr_on_bytes(
     preprocessed_png = encode_image_png(processed_bgr)
 
     ocr_start = time.perf_counter()
-    engine = get_ocr_engine()
-    # ONNX 推理串行加锁，防止多线程共享 RapidOCR 内部状态且避免 CPU 线程超配抖动
-    with _INFER_LOCK:
-        raw_items, _elapse = engine(processed_bgr)
+    raw_items = infer_ocr_raw(processed_bgr, det_profile=det_profile)
     ocr_ms = int(round((time.perf_counter() - ocr_start) * 1000))
 
     full_text, line_records, avg_conf = aggregate_lines_and_format(

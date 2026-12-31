@@ -41,18 +41,23 @@ class RetryableOcrTaskError(RuntimeError):
 
 
 def _is_retryable_exception(exc: Exception) -> bool:
-    """严格区分瞬时 I/O/基础设施异常（可重试）与业务/输入异常（立即 FAILED，不浪费队列重试）。"""
+    """严格区分瞬时 I/O/基础设施异常（可重试）与永久业务/文件缺失异常（立即 FAILED）。"""
+    # 明确排除不可重试的永久文件系统错误
+    if isinstance(exc, (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError)):
+        return False
     if isinstance(
         exc,
         (
             RetryableOcrTaskError,
             TimeoutError,
             ConnectionError,
-            OSError,
             OperationalError,
             DisconnectionError,
         ),
     ):
+        return True
+    # 仅保留非文件缺失类的底层 I/O 瞬断（如 BrokenPipeError/BlockingIOError 等）
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) not in {2, 13, 20, 21}:
         return True
     # 识别 MinIO / urllib3 / httpx 常见瞬时网络与 5xx 异常（避免在本地模式强制依赖第三方异常类导入）
     mod_name = type(exc).__module__.lower()
@@ -60,7 +65,14 @@ def _is_retryable_exception(exc: Exception) -> bool:
     if any(k in mod_name for k in ("urllib3", "httpx", "httpcore", "minio", "redis")) and any(
         k in cls_name for k in ("timeout", "connection", "network", "protocol", "s3error", "pool")
     ):
+        s3_code = str(getattr(exc, "code", "") or "")
+        if s3_code in {"NoSuchKey", "NoSuchBucket", "NoSuchObject", "AccessDenied"}:
+            return False
         return True
+    # 检查被业务包装层转发的底层瞬时原因链
+    cause = getattr(exc, "__cause__", None)
+    if isinstance(cause, Exception) and cause is not exc:
+        return _is_retryable_exception(cause)
     return False
 
 
@@ -116,21 +128,40 @@ def _maybe_expand_fullpage_task_in_worker(
     child_ids: list[int] = []
 
     with SessionLocal() as db:
+        from app.core.response import BusinessException
+
         with pg_worker_bypass_context(db):
             owner = db.get(User, user_id)
-            owner_tid = get_user_tenant_id(owner) if owner is not None else "default"
+            if owner is None:
+                cur = db.get(OcrTask, task_id)
+                if cur is not None:
+                    cur.crop_box_json = base_box
+                    cur.updated_at = utcnow_naive()
+                    db.commit()
+                return base_box, []
+            owner_tid = get_user_tenant_id(owner)
 
         with acquire_tenant_quota_lock(owner_tid):
             with pg_worker_bypass_context(db):
-                # 逐项或整批检查剩余配额，防止整页自动裂变绕过单租户日配额/在途上限
+                # 仅因配额/队列业务限流逐项递减允许裂变数，不吞并数据库异常
                 allowed_extra = len(remaining)
-                if owner is not None and allowed_extra > 0:
-                    while allowed_extra > 0:
-                        try:
-                            check_ocr_quota_and_queue(db, owner, requested_count=allowed_extra)
-                            break
-                        except Exception:
-                            allowed_extra -= 1
+                while allowed_extra > 0:
+                    try:
+                        check_ocr_quota_and_queue(db, owner, requested_count=allowed_extra)
+                        break
+                    except BusinessException:
+                        allowed_extra -= 1
+
+                # 若剩余配额不足以拆出任何子题，保留原始整页识别框而非缩小为第 1 题导致后半页静默丢题
+                if allowed_extra == 0:
+                    fallback_box = dict(base_box)
+                    fallback_box["split_skipped_reason"] = "quota_exhausted"
+                    cur = db.get(OcrTask, task_id)
+                    if cur is not None:
+                        cur.crop_box_json = fallback_box
+                        cur.updated_at = utcnow_naive()
+                        db.commit()
+                    return fallback_box, []
 
                 new_children: list[OcrTask] = []
                 for sub in remaining[:allowed_extra]:
@@ -157,6 +188,8 @@ def _maybe_expand_fullpage_task_in_worker(
                 child_ids = [ct.id for ct in new_children]
                 if child_ids:
                     first_box["split_child_ids"] = child_ids
+                if allowed_extra < len(remaining):
+                    first_box["split_truncated"] = True
 
                 cur = db.get(OcrTask, task_id)
                 if cur is not None:
@@ -168,23 +201,26 @@ def _maybe_expand_fullpage_task_in_worker(
 
 
 def process_ocr_task(task_id: int, attempt: int = 0, max_retries: int = 0) -> None:
-    """核心 OCR Worker 任务执行函数：驱动 PENDING -> PROCESSING -> SUCCESS / FAILED（瞬时故障按策略重抛触发重试）。"""
+    """核心 OCR Worker 任务执行函数：原子 CAS 抢占 PENDING -> PROCESSING -> SUCCESS / FAILED（瞬时故障按策略重抛触发重试）。"""
     saved_objects: list[tuple[str, str]] = []
     storage = get_storage()
     child_ids_to_enqueue: list[int] = []
 
     with SessionLocal() as db:
         with pg_worker_bypass_context(db):
+            # 原子 CAS 抢占 PENDING，杜绝多 Worker 重复执行、重复裂变子题或覆写已完成 SUCCESS 任务
+            claim_res = db.execute(
+                update(OcrTask)
+                .where(OcrTask.id == task_id, OcrTask.status == "PENDING")
+                .values(status="PROCESSING", error_message=None, updated_at=utcnow_naive())
+            )
+            db.commit()
+            if (claim_res.rowcount or 0) != 1:
+                logger.info("OCR 任务不存在或已被其他 Worker 抢占/处理，跳过执行: task_id=%s", task_id)
+                return
             task = db.get(OcrTask, task_id)
             if task is None:
-                logger.warning("OCR 任务不存在，跳过执行: task_id=%s", task_id)
                 return
-
-            # 切换到处理中状态
-            task.status = "PROCESSING"
-            task.error_message = None
-            task.updated_at = utcnow_naive()
-            db.commit()
 
         try:
             with pg_worker_bypass_context(db):
@@ -223,7 +259,10 @@ def process_ocr_task(task_id: int, attempt: int = 0, max_retries: int = 0) -> No
             if child_ids_to_enqueue:
                 queue = get_task_queue()
                 for cid in child_ids_to_enqueue:
-                    queue.enqueue_ocr_task(cid)
+                    try:
+                        queue.enqueue_ocr_task(cid)
+                    except Exception as enq_exc:
+                        logger.warning("裂变子任务入队暂失败（将由僵死巡检补入队）child_task_id=%s: %s", cid, enq_exc)
 
             result = run_ocr_on_bytes(
                 page_img_bytes=page_bytes,
@@ -257,7 +296,10 @@ def process_ocr_task(task_id: int, attempt: int = 0, max_retries: int = 0) -> No
                 fresh_task.updated_at = utcnow_naive()
                 db.commit()
         except Exception as exc:
-            db.rollback()
+            try:
+                db.rollback()
+            except Exception:
+                pass
             # 清理本次失败产生的孤儿对象文件
             for cat, fname in saved_objects:
                 storage.delete(cat, fname)
@@ -271,23 +313,32 @@ def process_ocr_task(task_id: int, attempt: int = 0, max_retries: int = 0) -> No
                     max_retries,
                     exc,
                 )
-                with pg_worker_bypass_context(db):
-                    pending_task = db.get(OcrTask, task_id)
-                    if pending_task is not None:
-                        pending_task.status = "PENDING"
-                        pending_task.error_message = f"瞬时故障待重试 ({attempt + 1}/{max_retries}): {str(exc)[:300]}"
-                        pending_task.updated_at = utcnow_naive()
-                        db.commit()
+                # 使用全新独立 Session 回写 PENDING，防止原数据库连接已断开导致二次异常跳过重试
+                try:
+                    with SessionLocal() as err_db:
+                        with pg_worker_bypass_context(err_db):
+                            pending_task = err_db.get(OcrTask, task_id)
+                            if pending_task is not None and pending_task.status == "PROCESSING":
+                                pending_task.status = "PENDING"
+                                pending_task.error_message = f"瞬时故障待重试 ({attempt + 1}/{max_retries}): {str(exc)[:300]}"
+                                pending_task.updated_at = utcnow_naive()
+                                err_db.commit()
+                except Exception as write_exc:
+                    logger.warning("独立 Session 回写 PENDING 失败，仍向上抛出以触发队列重试 task_id=%s: %s", task_id, write_exc)
                 raise RetryableOcrTaskError(str(exc)) from exc
 
             logger.exception("OCR 任务执行失败（终止态） task_id=%s: %s", task_id, exc)
-            with pg_worker_bypass_context(db):
-                failed_task = db.get(OcrTask, task_id)
-                if failed_task is not None:
-                    failed_task.status = "FAILED"
-                    failed_task.error_message = str(exc)[:1000]
-                    failed_task.updated_at = utcnow_naive()
-                    db.commit()
+            try:
+                with SessionLocal() as err_db:
+                    with pg_worker_bypass_context(err_db):
+                        failed_task = err_db.get(OcrTask, task_id)
+                        if failed_task is not None and failed_task.status == "PROCESSING":
+                            failed_task.status = "FAILED"
+                            failed_task.error_message = str(exc)[:1000]
+                            failed_task.updated_at = utcnow_naive()
+                            err_db.commit()
+            except Exception as write_exc:
+                logger.warning("独立 Session 回写 FAILED 失败 task_id=%s: %s", task_id, write_exc)
 
 
 def reclaim_stale_processing_tasks(stale_after_seconds: int = 300, limit: int = 50) -> int:

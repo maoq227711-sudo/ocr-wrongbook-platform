@@ -157,13 +157,14 @@ class WrongbookLangChainAgent:
         citations: list[dict[str, Any]] = []
         card_refs: list[dict[str, Any]] = []
         entity_updates: dict[str, Any] = {}
+        token_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         used_memory = False
         actual_mode = "offline"
 
         use_online = (mode == "online" and bool(api_key)) or (llm_override is not None)
         if use_online:
             actual_mode = "online"
-            answer, steps, citations, card_refs, entity_updates = self._run_online_llm_loop(
+            answer, steps, citations, card_refs, entity_updates, token_usage = self._run_online_llm_loop(
                 query=clean_q,
                 history=history_snapshot,
                 summary_text=summary_snapshot,
@@ -251,8 +252,30 @@ class WrongbookLangChainAgent:
             "citations": citations,
             "question_cards": question_cards,
             "memory_snapshot": mem_snapshot,
+            "token_usage": token_usage,
             "total_latency_ms": total_ms,
         }
+
+    @staticmethod
+    def _extract_token_usage(ai_msg: Any) -> tuple[int, int, int]:
+        """从 LangChain AIMessage 提取单步 (prompt_tokens, completion_tokens, total_tokens)。"""
+        meta = getattr(ai_msg, "usage_metadata", None)
+        if isinstance(meta, dict) and meta:
+            p = int(meta.get("input_tokens") or meta.get("prompt_tokens") or 0)
+            c = int(meta.get("output_tokens") or meta.get("completion_tokens") or 0)
+            t = int(meta.get("total_tokens") or (p + c))
+            if p > 0 or c > 0 or t > 0:
+                return max(0, p), max(0, c), max(0, t)
+
+        resp_meta = getattr(ai_msg, "response_metadata", None)
+        if isinstance(resp_meta, dict):
+            tu = resp_meta.get("token_usage") or resp_meta.get("usage")
+            if isinstance(tu, dict):
+                p = int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
+                c = int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
+                t = int(tu.get("total_tokens") or (p + c))
+                return max(0, p), max(0, c), max(0, t)
+        return 0, 0, 0
 
     def _run_online_llm_loop(
         self,
@@ -267,7 +290,7 @@ class WrongbookLangChainAgent:
         model: str | None,
         llm_override: Any | None,
         max_steps: int,
-    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, int]]:
         """联网模式：通过 ChatOpenAI.bind_tools() 驱动标准 LangChain 多步 ReAct 工具调用循环。"""
         managed_http_client: Any | None = None
         if llm_override is not None:
@@ -304,11 +327,16 @@ class WrongbookLangChainAgent:
         citations: list[dict[str, Any]] = []
         card_refs: list[dict[str, Any]] = []
         entity_updates: dict[str, Any] = {}
+        token_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         final_answer = ""
 
         try:
             for step_idx in range(1, max(1, max_steps) + 1):
                 ai_msg = llm_with_tools.invoke(messages)
+                p_tok, c_tok, t_tok = self._extract_token_usage(ai_msg)
+                token_usage["prompt_tokens"] += p_tok
+                token_usage["completion_tokens"] += c_tok
+                token_usage["total_tokens"] += t_tok
                 messages.append(ai_msg)
                 tool_calls = getattr(ai_msg, "tool_calls", None) or []
                 if not tool_calls:
@@ -364,7 +392,7 @@ class WrongbookLangChainAgent:
 
         if not final_answer:
             final_answer = "已完成工具检索与多步编排，请查看关联错题与溯源引用。"
-        return final_answer, steps, citations, card_refs, entity_updates
+        return final_answer, steps, citations, card_refs, entity_updates, token_usage
 
     def run_study_plan_workflow(
         self,

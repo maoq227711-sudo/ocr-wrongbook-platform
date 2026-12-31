@@ -147,7 +147,11 @@ class MinIOStorageBackend(StorageBackend):
             response = self.client.get_object(self.bucket, object_name)
             return response.read()
         except Exception as exc:
-            raise BusinessException("请求的对象文件不存在", code=ERR_NOT_FOUND, http_status=404) from exc
+            # 仅对明确的对象/桶不存在转 404，保留网络超时、断连与 5xx 异常供异步 Worker 自动重试
+            err_code = str(getattr(exc, "code", "") or "")
+            if err_code in {"NoSuchKey", "NoSuchBucket", "NoSuchObject"}:
+                raise BusinessException("请求的对象文件不存在", code=ERR_NOT_FOUND, http_status=404) from exc
+            raise
         finally:
             if response is not None:
                 response.close()

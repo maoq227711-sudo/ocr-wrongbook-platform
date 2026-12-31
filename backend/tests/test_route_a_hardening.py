@@ -482,3 +482,237 @@ def test_admin_list_tenants_and_users_eliminate_n_plus_1_queries(client: TestCli
     # 旧实现为 2 + 2*8 = 18+ 条 SQL，GROUP BY 批量聚合后应控制在常量级（含鉴权查询 <= 8 条）
     assert u_sql_cnt <= 8, f"admin_list_users 存在 N+1 查询，实际执行 {u_sql_cnt} 条 SQL"
     assert all(item["paper_count"] == 1 and item["question_count"] == 1 for item in u_items)
+
+
+def test_agent_online_mode_tracks_token_usage_and_eval_detects_hallucination() -> None:
+    """5. 联网 Agent 必须准确累加多步 Token 消耗，在线评测框架必须可测工具调用准确率、幻觉率（伪造题号）与估算成本。"""
+    import sys
+
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    project_root = str(Path(__file__).resolve().parents[2])
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
+    from benchmarks.eval_agent import (
+        compare_offline_vs_online,
+        run_agent_evaluation,
+        run_online_agent_evaluation,
+    )
+
+    class _ProtocolMockLlm:
+        """协议级可控 Mock LLM：第 1 步发标准 tool_calls + usage_metadata，第 2 步合成回答（在特定用例故意捏造 #999 幻觉题号）。"""
+
+        def __init__(self, inject_hallucination_on_query_substr: str = "") -> None:
+            self.inject_hallucination_on_query_substr = inject_hallucination_on_query_substr
+
+        def bind_tools(self, _tools):
+            return self
+
+        def invoke(self, messages):
+            last = messages[-1]
+            # 第一步：尚未收到 ToolMessage，根据人类提问发出工具调用
+            if not isinstance(last, ToolMessage):
+                q = str(getattr(last, "content", ""))
+                if "到期" in q or "复习" in q:
+                    tc = {"name": "recall_due_reviews", "args": {"limit": 5}, "id": "call_mock_1"}
+                elif "诊断" in q or "考点" in q:
+                    tc = {"name": "diagnose_question_knowledge", "args": {"subject": "高等数学", "stem_text": q}, "id": "call_mock_1"}
+                elif "学情" in q or "统计" in q:
+                    tc = {"name": "get_learning_overview", "args": {"days": 30}, "id": "call_mock_1"}
+                else:
+                    args = {"query": q}
+                    if "高等数学" in q or "高数" in q:
+                        args["subject"] = "高等数学"
+                    tc = {"name": "search_wrong_questions", "args": args, "id": "call_mock_1"}
+                return AIMessage(
+                    content="",
+                    tool_calls=[tc],
+                    usage_metadata={"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
+                )
+
+            # 第二步：根据工具返回生成最终回答
+            human_q = next((str(m.content) for m in reversed(messages) if getattr(m, "type", "") == "human"), "")
+            if self.inject_hallucination_on_query_substr and self.inject_hallucination_on_query_substr in human_q:
+                ans = "根据错题库检索，建议你重点复盘不存在的错题 #999（虚构幻觉引用）。"
+            else:
+                ans = "已基于工具检索结果为你整理相关错题与考点。"
+            return AIMessage(
+                content=ans,
+                usage_metadata={"input_tokens": 200, "output_tokens": 50, "total_tokens": 250},
+            )
+
+    # 先验证只测前 4 条核心用例（含故意在 C01 注入 #999 幻觉）
+    online_report = run_online_agent_evaluation(
+        llm_override=_ProtocolMockLlm(inject_hallucination_on_query_substr="洛必达法则"),
+        model="mock-gpt-4o-mini",
+        max_cases=4,
+    )
+    assert online_report["mode"] == "online"
+    assert online_report["model"] == "mock-gpt-4o-mini"
+    assert online_report["total_cases"] == 4
+    assert online_report["cross_tenant_isolation_pass_rate"] == 1.0
+    # 每条用例 2 步 LLM 调用：120+200=320 prompt, 30+50=80 completion, 400 total -> 4 条合计 1600 tokens
+    assert online_report["total_prompt_tokens"] == 1280
+    assert online_report["total_completion_tokens"] == 320
+    assert online_report["total_tokens"] == 1600
+    assert online_report["estimated_cost_usd"] > 0.0
+    # 必须精准捕获 C01 中捏造的 #999 幻觉引用
+    assert online_report["hallucination_count"] == 1
+    assert online_report["hallucination_rate"] == 0.25
+
+    offline_report = run_agent_evaluation(max_cases=4)
+    assert offline_report["total_cases"] == 4
+    comparison = compare_offline_vs_online(offline_report, online_report)
+    assert comparison["offline"]["total_cases"] == 4
+    assert comparison["online"]["total_cases"] == 4
+    assert "hallucination_rate" in comparison["online"]
+    assert "tool_selection_accuracy_delta" in comparison["deltas"]
+
+
+def test_image_preprocess_safe_border_padding_and_tuned_ocr_recalls_tight_strip() -> None:
+    """6. 自适应纸底留白与单题 DBNet 调优（max/960）必须支持按需开关并可靠识别贴边窄条单题。"""
+    import cv2
+    from PIL import ImageDraw, ImageFont
+
+    from app.services.image_preprocess import add_safe_border_padding, preprocess_image
+    from app.services.ocr_pipeline import get_ocr_engine, run_ocr_on_bytes
+
+    # 6A. 验证 add_safe_border_padding 自动匹配偏暖纸底色而非硬编码纯白，且 pad_border=False 不改变坐标尺寸
+    warm_paper = np.full((100, 600, 3), (226, 232, 238), dtype=np.uint8)
+    padded = add_safe_border_padding(warm_paper)
+    assert padded.shape[0] > warm_paper.shape[0] and padded.shape[1] > warm_paper.shape[1]
+    assert np.allclose(padded[0, 0], (226, 232, 238), atol=2)
+
+    no_pad_img, _ = preprocess_image(
+        warm_paper,
+        options={"remove_red": False, "deshadow": False, "deskew": False, "pad_border": False},
+    )
+    assert no_pad_img.shape[:2] == warm_paper.shape[:2]
+
+    # 2D 灰度图与空图安全保护，绝不抛 IndexError
+    gray_2d = np.full((64, 128), 210, dtype=np.uint8)
+    padded_gray = add_safe_border_padding(gray_2d)
+    assert padded_gray.ndim == 2 and padded_gray.shape[0] > 64 and int(padded_gray[0, 0]) == 210
+    empty_arr = np.empty((0, 0, 3), dtype=np.uint8)
+    assert add_safe_border_padding(empty_arr).size == 0
+
+    # 6B. 验证默认 OCR 引擎已应用针对高宽高比单题优化的 DBNet 参数（limit_type=max, limit_side_len=960）
+    tuned_engine = get_ocr_engine("tuned")
+    det_resize = tuned_engine.text_detector.preprocess_op[0]
+    det_post = tuned_engine.text_detector.postprocess_op
+    assert getattr(det_resize, "limit_type", None) == "max"
+    assert int(getattr(det_resize, "limit_side_len", 0)) == 960
+    assert float(getattr(det_post, "box_thresh", 1.0)) <= 0.4
+
+    # 6C. 构造一张上下紧贴边缘的高宽高比单题横条（96x880），兼容 Windows 与 Ubuntu CI 无中文字体环境
+    strip = Image.new("RGB", (880, 96), color=(246, 245, 240))
+    draw = ImageDraw.Draw(strip)
+    font = None
+    for cand in (
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ):
+        if Path(cand).is_file():
+            font = ImageFont.truetype(cand, 28)
+            break
+    if font is None:
+        font = ImageFont.load_default(size=28)
+    draw.text((6, 8), "11. Matrix A and B satisfy ABX=0 and BX=0 iff r(AB)=r(B)", fill=(25, 25, 25), font=font)
+    draw.text((6, 52), "A. r(A)=s  B. r(AB)=r(B)  C. r(A)=r(B)  D. r(A)=m", fill=(25, 25, 25), font=font)
+    buf = io.BytesIO()
+    strip.save(buf, format="PNG")
+    res = run_ocr_on_bytes(
+        page_img_bytes=buf.getvalue(),
+        crop_box={"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
+        preprocess_options={"remove_red": True, "deshadow": True, "deskew": False, "pad_border": True},
+        enable_formula=False,
+    )
+    rec_text = res.raw_ocr_json["text"]
+    assert len(rec_text) >= 20, f"贴边窄条单题识别过短/漏检: {rec_text!r}"
+    assert "r(AB)" in rec_text or "Matrix" in rec_text or "r(A)" in rec_text
+    # 验证裁剪原图保留原始窄条比例，而预处理图包含安全留白以保证前端叠加框坐标一致
+    pre_arr = cv2.imdecode(np.frombuffer(res.preprocessed_png, np.uint8), cv2.IMREAD_COLOR)
+    assert pre_arr.shape[0] > 96 and pre_arr.shape[1] > 880
+
+
+def test_review_hardening_cas_claim_auto_embedding_and_db_disconnect_retry(client: TestClient) -> None:
+    """7. 锁定全分支独立审查发现的 3 处边界：CAS 原子抢占防覆写、DB 闪断独立会话重试、auto 模式绝不隐式复用 LLM_API_KEY。"""
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import OperationalError
+
+    from app.infra.task_queue import RetryableOcrTaskError, _is_retryable_exception, process_ocr_task
+    from app.services.vector_index import HashProjectionEncoder, get_persistent_encoder
+
+    # 7A. 不可重试 FileNotFoundError 返回 False；瞬时网络/DB 异常（及原因链）返回 True
+    assert _is_retryable_exception(FileNotFoundError("missing.png")) is False
+    assert _is_retryable_exception(PermissionError("denied")) is False
+    assert _is_retryable_exception(TimeoutError("minio timeout")) is True
+    assert _is_retryable_exception(OperationalError("SELECT 1", {}, Exception("connection reset"))) is True
+
+    # 7B. EMBEDDING_PROVIDER="auto" 仅配置聊天 LLM_API_KEY 时绝不启用外网 OpenAI Embedding，避免保存错题同步阻塞
+    fake_settings = SimpleNamespace(
+        EMBEDDING_PROVIDER="auto",
+        RETRIEVER_BACKEND="pgvector",
+        EMBEDDING_API_KEY="",
+        EMBEDDING_API_BASE="",
+        EMBEDDING_MODEL="text-embedding-3-small",
+        LLM_API_KEY="sk-chat-only-key",
+        LLM_API_BASE="https://api.deepseek.com/v1",
+        LOCAL_EMBEDDING_ONNX_DIR="",
+        LOCAL_EMBEDDING_MODEL_NAME="bge-small-zh-v1.5",
+    )
+    with patch("app.services.vector_index.get_settings", return_value=fake_settings):
+        enc = get_persistent_encoder()
+        assert isinstance(enc, HashProjectionEncoder), f"auto 模式不应隐式复用 LLM_API_KEY，实际返回: {type(enc)}"
+
+    # 7C. CAS 原子抢占：已 SUCCESS 的任务再次调用 process_ocr_task 必须直接跳过，不得覆写状态
+    _, uid = _register_and_login(client, "stu_cas_guard_1")
+    paper_id = _seed_paper_for_user(uid, title="CAS抢占测试卷")
+    with SessionLocal() as db:
+        t_done = OcrTask(
+            user_id=uid,
+            paper_id=paper_id,
+            page_no=1,
+            crop_box_json={"x": 0.1, "y": 0.1, "w": 0.4, "h": 0.2},
+            preprocess_options_json={},
+            status="SUCCESS",
+            raw_ocr_json={"text": "已完成不可覆写"},
+        )
+        t_db_err = OcrTask(
+            user_id=uid,
+            paper_id=paper_id,
+            page_no=1,
+            crop_box_json={"x": 0.1, "y": 0.1, "w": 0.4, "h": 0.2},
+            preprocess_options_json={},
+            status="PENDING",
+        )
+        db.add_all([t_done, t_db_err])
+        db.commit()
+        done_id, db_err_id = t_done.id, t_db_err.id
+
+    with patch("app.infra.task_queue.run_ocr_on_bytes", side_effect=AssertionError("已 SUCCESS 任务不得再次进入 OCR")):
+        process_ocr_task(done_id)
+    with SessionLocal() as db:
+        after_done = db.get(OcrTask, done_id)
+        assert after_done is not None and after_done.status == "SUCCESS"
+        assert (after_done.raw_ocr_json or {}).get("text") == "已完成不可覆写"
+
+    # 7D. 发生 DB OperationalError 瞬断时，通过独立 Session 回写 PENDING 并稳定抛出 RetryableOcrTaskError
+    with patch.object(
+        get_storage(),
+        "read_bytes",
+        side_effect=OperationalError("SELECT 1", {}, Exception("db connection dropped")),
+    ):
+        try:
+            process_ocr_task(db_err_id, attempt=0, max_retries=2)
+            raise AssertionError("OperationalError 应抛出 RetryableOcrTaskError")
+        except RetryableOcrTaskError:
+            pass
+    with SessionLocal() as db:
+        after_err = db.get(OcrTask, db_err_id)
+        assert after_err is not None and after_err.status == "PENDING"

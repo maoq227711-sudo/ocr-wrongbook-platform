@@ -88,17 +88,17 @@ def run_experiment(dataset_dir: Path = DEFAULT_DATASET_DIR) -> None:
     run_ocr_on_bytes(
         warmup_bytes,
         {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
-        preprocess_options={"remove_red": False, "deshadow": False, "deskew": False},
+        preprocess_options={"remove_red": False, "deshadow": False, "deskew": False, "pad_border": False, "det_profile": "default"},
     )
 
     configs = [
         (
             "方案A：RapidOCR默认裸跑",
-            {"remove_red": False, "deshadow": False, "deskew": False},
+            {"remove_red": False, "deshadow": False, "deskew": False, "pad_border": False, "det_profile": "default"},
         ),
         (
-            "方案B：OpenCV预处理+RapidOCR",
-            {"remove_red": True, "deshadow": True, "deskew": True},
+            "方案B：OpenCV预处理+单题检测适配",
+            {"remove_red": True, "deshadow": True, "deskew": True, "pad_border": True, "det_profile": "tuned"},
         ),
     ]
 

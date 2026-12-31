@@ -37,7 +37,7 @@ def _pg_urls() -> tuple[str, str]:
 def test_real_postgresql_fail_closed_rls_and_non_superuser_isolation() -> None:
     """在真实 PostgreSQL 16 中验证：9 张表全部 ENABLE+FORCE RLS、非 SUPERUSER 账号受限、空上下文 Fail-Closed、跨租户读写双拦截。"""
     from app.core.security import hash_password
-    from app.core.tenant import set_pg_tenant_context
+    from app.core.tenant import reset_pg_tenant_context, set_pg_tenant_context
     from app.models.question import WrongQuestion
     from app.models.tenant import Tenant
     from app.models.user import User
@@ -59,6 +59,8 @@ def test_real_postgresql_fail_closed_rls_and_non_superuser_isolation() -> None:
         "question_embeddings",
         "password_reset_tokens",
     ]
+    qa_id: int | None = None
+    qb_id: int | None = None
     try:
         # 1. 验证连接账号 ocr_app 为非 SUPERUSER 且 NOBYPASSRLS，且全部 9 表均 ENABLE + FORCE RLS
         with app_engine.connect() as conn:
@@ -122,30 +124,44 @@ def test_real_postgresql_fail_closed_rls_and_non_superuser_isolation() -> None:
 
         # 4. 租户 A 上下文：仅可见租户 A 错题，绝对不可见租户 B 错题
         with AppSession() as db:
-            set_pg_tenant_context(db, tenant_id="ci_school_a", bypass=False)
-            visible_ids = {
-                int(r[0])
-                for r in db.execute(
-                    text("SELECT id FROM wrong_questions WHERE id IN (:a, :b)"),
-                    {"a": qa_id, "b": qb_id},
-                ).all()
-            }
-            assert qa_id in visible_ids
-            assert qb_id not in visible_ids
+            tok = set_pg_tenant_context(db, tenant_id="ci_school_a", is_admin=False)
+            try:
+                visible_ids = {
+                    int(r[0])
+                    for r in db.execute(
+                        text("SELECT id FROM wrong_questions WHERE id IN (:a, :b)"),
+                        {"a": qa_id, "b": qb_id},
+                    ).all()
+                }
+                assert qa_id in visible_ids
+                assert qb_id not in visible_ids
+            finally:
+                reset_pg_tenant_context(tok)
 
         # 5. WITH CHECK 写防越权：在租户 A 上下文尝试向 wrong_questions 写入归属租户 B 用户的记录，必须被 PG RLS 拒绝
         with AppSession() as db:
-            set_pg_tenant_context(db, tenant_id="ci_school_a", bypass=False)
-            with pytest.raises(ProgrammingError):
-                db.execute(
-                    text(
-                        "INSERT INTO wrong_questions (user_id, subject, question_type, stem_text, answer_text, note_text, error_reason, mastery_level, wrong_count, created_at, updated_at) "
-                        "VALUES (:uid, '高等数学', '解答题', '越权写入探测', '', '', '', 0, 1, NOW(), NOW())"
-                    ),
-                    {"uid": ub_id},
-                )
-            db.rollback()
+            tok = set_pg_tenant_context(db, tenant_id="ci_school_a", is_admin=False)
+            try:
+                with pytest.raises(ProgrammingError) as exc_info:
+                    db.execute(
+                        text(
+                            "INSERT INTO wrong_questions (user_id, subject, question_type, stem_text, answer_text, note_text, error_reason, mastery_level, wrong_count, next_review_at, created_at, updated_at) "
+                            "VALUES (:uid, '高等数学', '解答题', '越权写入探测', '', '', '', 0, 1, NOW(), NOW(), NOW())"
+                        ),
+                        {"uid": ub_id},
+                    )
+                assert "row-level security" in str(exc_info.value).lower()
+                db.rollback()
+            finally:
+                reset_pg_tenant_context(tok)
     finally:
+        if qa_id is not None or qb_id is not None:
+            with AdminSession() as db:
+                db.execute(text("SELECT set_config('app.rls_bypass', 'on', true)"))
+                for qid in (qa_id, qb_id):
+                    if qid is not None:
+                        db.execute(text("DELETE FROM wrong_questions WHERE id = :qid"), {"qid": qid})
+                db.commit()
         app_engine.dispose()
         admin_engine.dispose()
 
@@ -153,7 +169,7 @@ def test_real_postgresql_fail_closed_rls_and_non_superuser_isolation() -> None:
 def test_real_pgvector_hnsw_dense_semantic_cosine_search() -> None:
     """在真实 PostgreSQL pgvector 中验证：稠密语义向量写入 embedding_vec 列、`<=>` 余弦距离排序与同义词召回。"""
     from app.core.security import hash_password
-    from app.core.tenant import set_pg_tenant_context
+    from app.core.tenant import reset_pg_tenant_context, set_pg_tenant_context
     from app.models.question import WrongQuestion
     from app.models.question_embedding import EMBEDDING_DIM, QuestionEmbedding
     from app.models.tenant import Tenant
@@ -171,6 +187,8 @@ def test_real_pgvector_hnsw_dense_semantic_cosine_search() -> None:
     AdminSession = sessionmaker(bind=admin_engine, autoflush=False, autocommit=False)
     AppSession = sessionmaker(bind=app_engine, autoflush=False, autocommit=False)
 
+    q_target_id: int | None = None
+    q_other_id: int | None = None
     try:
         # 1. 验证 pgvector 扩展与 HNSW 索引真实存在于 PostgreSQL
         with admin_engine.connect() as conn:
@@ -246,39 +264,50 @@ def test_real_pgvector_hnsw_dense_semantic_cosine_search() -> None:
             patch("app.services.vector_index.get_persistent_encoder", return_value=encoder),
         ):
             with AppSession() as db:
-                set_pg_tenant_context(db, tenant_id="ci_pgvec_tenant", bypass=False)
-                qt = db.get(WrongQuestion, q_target_id)
-                qo = db.get(WrongQuestion, q_other_id)
-                assert qt is not None and qo is not None
-                sync_question_embedding(db, qt)
-                sync_question_embedding(db, qo)
-                db.commit()
+                tok = set_pg_tenant_context(db, tenant_id="ci_pgvec_tenant", is_admin=False)
+                try:
+                    qt = db.get(WrongQuestion, q_target_id)
+                    qo = db.get(WrongQuestion, q_other_id)
+                    assert qt is not None and qo is not None
+                    sync_question_embedding(db, qt)
+                    sync_question_embedding(db, qo)
+                    db.commit()
 
-                # 确认真实 pgvector embedding_vec 列非空
-                non_null_cnt = db.execute(
-                    text(
-                        "SELECT count(*) FROM question_embeddings "
-                        "WHERE question_id IN (:a, :b) AND embedding_vec IS NOT NULL"
-                    ),
-                    {"a": q_target_id, "b": q_other_id},
-                ).scalar_one()
-                assert non_null_cnt == 2
+                    # 确认真实 pgvector embedding_vec 列非空
+                    non_null_cnt = db.execute(
+                        text(
+                            "SELECT count(*) FROM question_embeddings "
+                            "WHERE question_id IN (:a, :b) AND embedding_vec IS NOT NULL"
+                        ),
+                        {"a": q_target_id, "b": q_other_id},
+                    ).scalar_one()
+                    assert non_null_cnt == 2
 
-                # 零字面重合的同义词查询走真实 PostgreSQL `<=>` 余弦距离排序
-                retriever = PgVectorPersistentRetriever(fallback=local_vector_index)
-                hits, _ = retriever.search_user_questions(
-                    db=db,
-                    user_id=uid,
-                    query="BFS 广度优先遍历步骤",
-                    subject="数据结构",
-                    top_k=2,
-                )
-                assert len(hits) >= 1
-                assert hits[0]["question_id"] == q_target_id
-                assert hits[0]["score"] > 0.75
-                emb = db.get(QuestionEmbedding, q_target_id)
-                assert emb is not None and emb.embedding_model == "openai:text-embedding-3-small"
+                    # 零字面重合的同义词查询走真实 PostgreSQL `<=>` 余弦距离排序
+                    retriever = PgVectorPersistentRetriever(fallback=local_vector_index)
+                    hits, _ = retriever.search_user_questions(
+                        db=db,
+                        user_id=uid,
+                        query="BFS 广度优先遍历步骤",
+                        subject="数据结构",
+                        top_k=2,
+                    )
+                    assert len(hits) >= 1
+                    assert hits[0]["question_id"] == q_target_id
+                    assert hits[0]["score"] > 0.75
+                    emb = db.get(QuestionEmbedding, q_target_id)
+                    assert emb is not None and emb.embedding_model == "openai:text-embedding-3-small"
+                finally:
+                    reset_pg_tenant_context(tok)
     finally:
+        if q_target_id is not None or q_other_id is not None:
+            with AdminSession() as db:
+                db.execute(text("SELECT set_config('app.rls_bypass', 'on', true)"))
+                for qid in (q_target_id, q_other_id):
+                    if qid is not None:
+                        db.execute(text("DELETE FROM question_embeddings WHERE question_id = :qid"), {"qid": qid})
+                        db.execute(text("DELETE FROM wrong_questions WHERE id = :qid"), {"qid": qid})
+                db.commit()
         admin_engine.dispose()
         app_engine.dispose()
 

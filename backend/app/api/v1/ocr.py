@@ -154,7 +154,7 @@ def get_ocr_tasks_batch(
                     extra_child_ids.append(cid)
 
     if extra_child_ids:
-        child_tasks = list(db.scalars(select(OcrTask).where(OcrTask.id.in_(extra_child_ids[:50]))).all())
+        child_tasks = list(db.scalars(select(OcrTask).where(OcrTask.id.in_(extra_child_ids[:200]))).all())
         for ct in child_tasks:
             assert_owner_or_admin(ct.user_id, current_user)
             tasks.append(ct)

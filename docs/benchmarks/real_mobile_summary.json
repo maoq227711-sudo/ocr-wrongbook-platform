@@ -1,0 +1,89 @@
+{
+  "dataset": "真实手机拍摄跨学科试卷 30 题消融集（34 页实拍原图精选裁剪）",
+  "sample_count": 30,
+  "scenarios": {
+    "ds408_curved_red": "408曲面红批",
+    "physics_clipped_shadow": "物理剪贴阴影",
+    "linalg_dense_annotation": "线代密集圈画",
+    "handwritten_watermark": "手写水印遮挡",
+    "handwritten_ruled_notebook": "横格手写笔记"
+  },
+  "summary": [
+    {
+      "plan": "方案A：RapidOCR 默认裸跑",
+      "sample_count": 30,
+      "model_size_mb": 13.07,
+      "avg_preprocess_ms": 0.0,
+      "avg_ocr_ms": 1505.9,
+      "avg_total_ms": 1530.2,
+      "peak_memory_mb": 273.2,
+      "avg_cer_percent": 39.47,
+      "printed_22_avg_cer_percent": 35.16,
+      "handwritten_8_avg_cer_percent": 51.32,
+      "per_scenario_cer_percent": {
+        "ds408_curved_red": 31.61,
+        "physics_clipped_shadow": 38.69,
+        "linalg_dense_annotation": 37.56,
+        "handwritten_watermark": 16.77,
+        "handwritten_ruled_notebook": 85.88
+      }
+    },
+    {
+      "plan": "方案B1：仅 HSV 去红批",
+      "sample_count": 30,
+      "model_size_mb": 13.07,
+      "avg_preprocess_ms": 7.7,
+      "avg_ocr_ms": 1090.4,
+      "avg_total_ms": 1122.8,
+      "peak_memory_mb": 273.4,
+      "avg_cer_percent": 39.03,
+      "printed_22_avg_cer_percent": 34.46,
+      "handwritten_8_avg_cer_percent": 51.6,
+      "per_scenario_cer_percent": {
+        "ds408_curved_red": 32.33,
+        "physics_clipped_shadow": 36.66,
+        "linalg_dense_annotation": 35.81,
+        "handwritten_watermark": 16.77,
+        "handwritten_ruled_notebook": 86.44
+      }
+    },
+    {
+      "plan": "方案B2：去红批 + 去阴影 + 纠偏",
+      "sample_count": 30,
+      "model_size_mb": 13.07,
+      "avg_preprocess_ms": 23.9,
+      "avg_ocr_ms": 1292.4,
+      "avg_total_ms": 1343.1,
+      "peak_memory_mb": 290.2,
+      "avg_cer_percent": 35.02,
+      "printed_22_avg_cer_percent": 31.99,
+      "handwritten_8_avg_cer_percent": 43.33,
+      "per_scenario_cer_percent": {
+        "ds408_curved_red": 25.29,
+        "physics_clipped_shadow": 36.73,
+        "linalg_dense_annotation": 38.43,
+        "handwritten_watermark": 17.84,
+        "handwritten_ruled_notebook": 68.81
+      }
+    },
+    {
+      "plan": "方案B：完整流水线（含纸底留白+单题DBNet适配）",
+      "sample_count": 30,
+      "model_size_mb": 13.07,
+      "avg_preprocess_ms": 22.5,
+      "avg_ocr_ms": 1011.9,
+      "avg_total_ms": 1061.8,
+      "peak_memory_mb": 295.5,
+      "avg_cer_percent": 25.27,
+      "printed_22_avg_cer_percent": 20.14,
+      "handwritten_8_avg_cer_percent": 39.39,
+      "per_scenario_cer_percent": {
+        "ds408_curved_red": 21.18,
+        "physics_clipped_shadow": 26.8,
+        "linalg_dense_annotation": 11.75,
+        "handwritten_watermark": 16.41,
+        "handwritten_ruled_notebook": 62.37
+      }
+    }
+  ]
+}

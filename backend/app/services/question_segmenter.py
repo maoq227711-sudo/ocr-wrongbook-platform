@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from app.services.image_preprocess import decode_image_bytes, preprocess_image
-from app.services.ocr_pipeline import _INFER_LOCK, aggregate_lines_and_format, get_ocr_engine
+from app.services.ocr_pipeline import aggregate_lines_and_format, infer_ocr_raw
 
 # 水印、页码与无关边角文本过滤规则
 WATERMARK_RE = re.compile(
@@ -46,9 +46,7 @@ def _is_top_exam_title(line: dict[str, Any], img_h: float) -> bool:
 def _parse_normalized_lines(img_bgr: np.ndarray) -> list[dict[str, Any]]:
     """对不旋转纠偏的预处理图像运行 RapidOCR 并聚合成带归一化坐标的逻辑行列表。"""
     h, w = img_bgr.shape[:2]
-    engine = get_ocr_engine()
-    with _INFER_LOCK:
-        raw_items, _ = engine(img_bgr)
+    raw_items = infer_ocr_raw(img_bgr, det_profile="tuned")
 
     _, line_records, _ = aggregate_lines_and_format(raw_items)
     lines: list[dict[str, Any]] = []
@@ -250,9 +248,10 @@ def auto_segment_questions(
     """对整页试卷执行智能版面分析，自动识别并切割每道独立错题的归一化边界框。"""
     raw_bgr = decode_image_bytes(page_img_bytes)
 
-    # 检测坐标阶段关闭 deskew，确保返回的 [0,1] 边界框与前端 Konva 展示的原始试卷图 1:1 对齐
+    # 检测坐标阶段关闭 deskew 与 pad_border，确保返回的 [0,1] 边界框与前端 Konva 展示的原始试卷图 1:1 对齐
     opts = dict(preprocess_options or {})
     opts["deskew"] = False
+    opts["pad_border"] = False
     opts.setdefault("remove_red", True)
     opts.setdefault("deshadow", True)
     processed_bgr, _ = preprocess_image(raw_bgr, options=opts)
